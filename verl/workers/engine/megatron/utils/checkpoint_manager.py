@@ -499,7 +499,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
             model_entry: dict = {
                 "path": hf_rel,
                 "format": "huggingface",
-                "backend": "megatron-bridge",
+                "backend": getattr(type(self.bridge), "checkpoint_backend", "megatron-bridge"),
             }
             if self.peft_cls is not None:
                 model_entry["peft_adapter_path"] = os.path.join(hf_rel, "adapter")

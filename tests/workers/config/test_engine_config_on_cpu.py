@@ -23,6 +23,15 @@ class TestMcoreEngineConfig:
         assert config.tensor_model_parallel_size == 1
         assert config.sequence_parallel is False  # Should be auto-corrected
         assert config.seed == 42
+        assert config.bridge_backend == "nvidia"
+
+    def test_bridge_backend(self):
+        assert McoreEngineConfig(bridge_backend="nvidia").bridge_backend == "nvidia"
+        assert McoreEngineConfig(bridge_backend="mcore").bridge_backend == "mcore"
+        with pytest.raises(ValueError, match="bridge_backend"):
+            McoreEngineConfig(bridge_backend="auto")
+        with pytest.raises(ValueError, match="single-rank"):
+            McoreEngineConfig(bridge_backend="mcore", tensor_model_parallel_size=2)
 
     def test_post_init_validation(self):
         # Test TP size 1 forces sequence_parallel=False
