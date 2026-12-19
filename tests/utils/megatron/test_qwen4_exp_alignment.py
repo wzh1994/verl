@@ -196,25 +196,26 @@ def test_gdn_gate_decode_tile():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_qwen_decode_linear(monkeypatch):
+@pytest.mark.parametrize(("columns", "width"), [(320, 10240), (336, 10240), (1280, 2560)])
+def test_qwen_decode_linear(monkeypatch, columns, width):
     vllm = pytest.importorskip("vllm", minversion="0.35.0")
     from vllm.platforms import current_platform
 
-    from verl.utils.megatron.forward_alignment import qwen4_exp_worker as worker
+    from verl.utils.megatron.forward_alignment import qwen4_exp_worker, worker
 
     if vllm.__version__.split("+")[0] != "0.35.0" or not current_platform.is_device_capability(90):
         pytest.skip("Qwen decode dispatch requires vLLM 0.35.0 on SM90")
     torch.manual_seed(42)
-    layer = SimpleNamespace(weight=torch.randn(320, 10240, dtype=torch.bfloat16, device="cuda"))
-    x = torch.randn(5, 10240, dtype=torch.bfloat16, device="cuda")
+    layer = SimpleNamespace(weight=torch.randn(columns, width, dtype=torch.bfloat16, device="cuda"))
+    x = torch.randn(5, width, dtype=torch.bfloat16, device="cuda")
     reference = worker._linear(layer, x)
     monkeypatch.setattr(worker, "_linear", lambda layer, x, bias: reference)
     for n in range(1, 5):
-        actual = worker.decode_linear(layer, x[:n])
+        actual = qwen4_exp_worker.decode_linear(layer, x[:n])
         assert torch.equal(actual.view(torch.uint8), reference[:n].view(torch.uint8))
-    assert worker.decode_linear(layer, x) is reference
-    assert worker.decode_linear(layer, x[::2]) is reference
-    assert worker.decode_linear(layer, x[:1], reference[0]) is reference
+    assert qwen4_exp_worker.decode_linear(layer, x) is reference
+    assert qwen4_exp_worker.decode_linear(layer, x[::2]) is reference
+    assert qwen4_exp_worker.decode_linear(layer, x[:1], reference[0]) is reference
 
 
 def test_qwen_fp8_manifest():

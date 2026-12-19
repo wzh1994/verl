@@ -15,59 +15,25 @@
 
 from functools import partial, wraps
 
-import torch
-
 from .bindings import Bindings
 from .qwen4_exp import _gdn_norm, _prefill_rows, _StableSelection
-from .worker import _linear
+from .worker import decode_linear as _decode_linear
 
-# These Qwen projections use vLLM 0.35's untuned 128x128x64 BF16 tile on SM90.
+# Use narrower tiles for the HC down projection, including its padded
+# down + injection variant. Both share the prefill reduction over K.
 _DECODE_SHAPES = {
-    (320, 10240),
-    (1280, 2560),
-    (2560, 640),
-    (2560, 6144),
-    (10240, 320),
-    (12800, 2560),
-    (13952, 2560),
-    (16384, 2560),
-    (248320, 2560),
+    (320, 10240): 16,
+    (336, 10240): 16,
+    (1280, 2560): 128,
+    (2560, 640): 128,
+    (2560, 6144): 128,
+    (10240, 320): 128,
+    (12800, 2560): 128,
+    (13952, 2560): 128,
+    (16384, 2560): 128,
+    (248320, 2560): 128,
 }
-
-
-def decode_linear(layer, x, bias=None):
-    """Use a smaller row tile on the worker without changing the reduction over K."""
-    weight = layer.weight
-    if (
-        bias is not None
-        or x.ndim != 2
-        or not 1 <= len(x) <= 4
-        or weight.shape not in _DECODE_SHAPES
-        or x.size(1) != weight.size(1)
-        or x.dtype != torch.bfloat16
-        or weight.dtype != x.dtype
-        or x.device != weight.device
-        or not x.is_cuda
-        or not x.is_contiguous()
-        or not weight.is_contiguous()
-    ):
-        return _linear(layer, x, bias)
-
-    # setup_worker checks the vLLM version and SM capability before dispatch.
-    from vllm.model_executor.determinism.batch_invariant import matmul_kernel_persistent, num_compute_units
-
-    rows, width = x.shape
-    columns = weight.size(0)
-    transposed = weight.t()
-    output = x.new_empty((rows, columns))
-    sms = num_compute_units(x.device.index)
-    grid = (min(sms, (columns + 127) // 128),)
-    dims = (rows, columns, width)
-    strides = (*x.stride(), *transposed.stride(), *output.stride(), 1)
-    tile = dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=3, num_warps=4)
-    flags = dict(NUM_SMS=sms, A_LARGE=False, B_LARGE=False, C_LARGE=False, HAS_BIAS=False)
-    matmul_kernel_persistent[grid](x, transposed, output, None, *dims, *strides, **flags, **tile)
-    return output
+decode_linear = partial(_decode_linear, shapes=_DECODE_SHAPES)
 
 
 def _stable_indexer(forward):
