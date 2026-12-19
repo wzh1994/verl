@@ -88,11 +88,13 @@ class BucketedWeightSender:
         zmq_handle: str,
         bucket_size_mb: int = 512,
         use_shm: bool = False,
+        version: int | None = None,
     ):
         self.zmq_handle = zmq_handle
         self.bucket_size_mb = bucket_size_mb
         self.bucket_size = int(bucket_size_mb) << 20
         self.use_shm = use_shm
+        self.version = version
 
         self.zmq_context = zmq.Context.instance()
         self.socket = None
@@ -113,6 +115,7 @@ class BucketedWeightSender:
         self._reply_pending = False
         self._sent_last = False
         try:
+            self.sequence = 0
             self._init_socket()
             self._init_buffer()
 
@@ -148,6 +151,8 @@ class BucketedWeightSender:
                     self._direct_send_large_weight(name, weight)
                     continue
 
+                if self.version is not None and name in bucket_meta:
+                    raise ValueError(f"Duplicate policy weight {name}")
                 bucket_meta[name] = {
                     "name": name,
                     "shape": weight.shape,
@@ -216,12 +221,20 @@ class BucketedWeightSender:
 
     def _request(self, message, *, is_last: bool = False):
         """Send one message and wait for its reply; ``_reply_pending`` tells the abort path a reply is owed."""
+        if self.version is not None and isinstance(message, dict) and "bucket_meta" in message:
+            message.update(version=self.version, sequence=self.sequence)
+            self.sequence += 1
         self.socket.send_pyobj(message)
         self._reply_pending = True
         if is_last:
             self._sent_last = True
-        self.socket.recv()
+        if self.version is not None and not self.socket.poll(120_000):
+            raise TimeoutError(f"Missing receiver acknowledgement for version {self.version}")
+        reply = self.socket.recv()
         self._reply_pending = False
+        if self.version is not None and reply:
+            self._sent_last = True
+            raise RuntimeError(f"Receiver rejected policy version {self.version}")
 
     def _cleanup(self):
         """clean up"""
@@ -285,10 +298,13 @@ class BucketedWeightReceiver:
         zmq_handle: str,
         device: torch.device,
         use_shm: bool = False,
+        publication=None,
     ):
         self.zmq_handle = zmq_handle
         self.device = device
         self.use_shm = use_shm
+        self.publication = publication
+        self._ack = b""
 
         self.zmq_context = zmq.Context.instance()
         self.socket = None
@@ -313,8 +329,14 @@ class BucketedWeightReceiver:
 
             # receive bucket and update weights
             while True:
+                if self.publication is not None and not self.socket.poll(120_000):
+                    raise TimeoutError("Interrupted policy transfer")
                 metadata = self.socket.recv_pyobj()
                 self._raise_if_aborted(metadata)
+                if self.publication is not None:
+                    self._ack_pending = True
+                    self._ack = b"rejected"
+                    self.publication.check(metadata)
                 weights, tensor = [], None
                 for name, meta in metadata["bucket_meta"].items():
                     shape, dtype, offset, handle = meta["shape"], meta["dtype"], meta["offset"], meta["handle"]
@@ -331,8 +353,10 @@ class BucketedWeightReceiver:
                 on_bucket_received(weights, is_last)
                 get_torch_device().synchronize()
                 del weights, tensor
+                self._ack = b""
                 if not is_last:
                     self.socket.send(b"")
+                    self._ack_pending = False
                 else:
                     self._ack_pending = True
                     break
@@ -388,6 +412,6 @@ class BucketedWeightReceiver:
         # The guard keeps the REP socket's strict recv/send alternation valid.
         if self.socket is not None:
             if self._ack_pending:
-                self.socket.send(b"")
+                self.socket.send(self._ack)
             self.socket.close()
             self.socket = None

@@ -106,6 +106,12 @@ external_kv_cache_invalidation: reset
 # logprobs mode for rollout logprobs
 logprobs_mode: processed_logprobs
 
+# Apply the matching text worker kernels when Megatron policy alignment is enabled.
+forward_alignment: ${oc.select:actor_rollout_ref.actor.megatron.forward_alignment.enabled,false}
+
+# Use the same expert representation on both sides of the policy transfer.
+alignment_precision: ${oc.select:actor_rollout_ref.actor.megatron.forward_alignment.precision,bf16}
+
 # scheduling policy for vllm rollout
 scheduling_policy: fcfs
 

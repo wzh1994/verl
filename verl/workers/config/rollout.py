@@ -320,6 +320,8 @@ class RolloutConfig(BaseConfig):
     moe_tensor_parallel_size: int = 1
     max_num_batched_tokens: int = 8192
     logprobs_mode: Optional[str] = "processed_logprobs"
+    forward_alignment: bool = False
+    alignment_precision: str = "bf16"
     scheduling_policy: Optional[str] = "fcfs"
 
     # TODO: enable train_kwargs
@@ -492,6 +494,22 @@ class RolloutConfig(BaseConfig):
             if self.name == "vllm":
                 _check_salted_kv_connectors(self.engine_kwargs)
 
+        if self.forward_alignment and (
+            self.name != "vllm"
+            or self.tensor_model_parallel_size != 1
+            or self.pipeline_model_parallel_size != 1
+            or self.data_parallel_size != 1
+            or self.disaggregation.enabled
+            or self.checkpoint_engine.backend != "naive"
+            or self.logprobs_mode != "raw_logprobs"
+            or not self.calculate_log_probs
+            or self.topk_log_probs
+            or self.temperature != 1
+        ):
+            raise ValueError(
+                "Forward alignment requires single-rank vLLM, naive sync, raw_logprobs, "
+                "calculate_log_probs, topk=0 and temperature=1"
+            )
         if self.topk_log_probs < 0:
             raise ValueError("rollout.topk_log_probs must be non-negative.")
         if self.topk_log_probs:

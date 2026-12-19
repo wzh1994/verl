@@ -306,12 +306,21 @@ class vLLMColocateWorkerExtension:
             if draft_cfg is not None:
                 yield self._get_drafter_model(), draft_cfg
 
-    def monkey_patch_model(self, vocab_size: int, banned_token_ids: Optional[list[int]] = None):
+    def monkey_patch_model(
+        self, vocab_size: int, banned_token_ids: Optional[list[int]] = None, alignment_model: str | None = None
+    ):
         for model in self._iter_all_models():
-            # patch compute_logits to avoid sampling OOV and other illegal tokens
-            monkey_patch_compute_logits(model, vocab_size, banned_token_ids)
+            # Aligned policies exclude invalid samples after reading the raw policy logits.
+            if alignment_model is None:
+                monkey_patch_compute_logits(model, vocab_size, banned_token_ids)
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
+        if alignment_model is not None:
+            from verl.utils.megatron.forward_alignment.worker import setup_worker
+
+            self._alignment = setup_worker(self.model_runner.get_model(), alignment_model)
+            self._graph_storage = None
+            self._published_version = -1
         if self._nvfp4_per_token_config is not None:
             from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import (
                 attest_nvfp4_per_token_runtime,
@@ -388,9 +397,19 @@ class vLLMColocateWorkerExtension:
         peft_config: dict = None,
         base_sync_done=False,
         use_shm: bool = False,
+        version: int | None = None,
+        precision: str = "bf16",
     ):
         """Update the weights of the rollout model."""
         device = self._ensure_device()
+        publication = None
+        if getattr(self, "_alignment", None) is not None:
+            from .publication import Publication, expected_keys
+
+            config = self.model_runner.vllm_config.model_config
+            publication = Publication(version, expected_keys(config, precision))
+            if version < getattr(self, "_published_version", -1) or peft_config:
+                raise ValueError("Forward alignment requires a current, full policy snapshot")
 
         # =========================== step 1: prepare for weight loading ===========================
         lora_sync = bool(peft_config and base_sync_done)
@@ -404,7 +423,30 @@ class vLLMColocateWorkerExtension:
             zmq_handle=self._get_zmq_handle(),
             device=device,
             use_shm=use_shm,
+            publication=publication,
         )
+        if publication is not None:
+            from vllm.config import set_current_vllm_config
+
+            from verl.utils.megatron.forward_alignment.worker import setup_worker
+
+            receiver.receive_weights(on_bucket_received=publication.stage)
+            receipt = publication.receipt()
+
+            # Some quantizers replace their kernel during post-processing. Restore the original
+            # methods before entering the loader and rebind only after finish_reload completed.
+            # Rebuild graphs on every reload, even when parameter addresses survive. Private
+            # dependencies (e.g. Humming locks) are not part of the model's buffers.
+            self._graph_storage = None
+            self._alignment.close()
+            with set_current_vllm_config(self.model_runner.vllm_config):
+                with self._weight_reload_context():
+                    self._update_weights(publication.weights, peft_config=None, base_sync_done=False)
+                self._alignment = setup_worker(self.model_runner.get_model(), config.hf_config.model_type)
+            if self._is_engram_model:
+                self._engram_weights_loaded = True
+            self._published_version = version
+            return receipt
         # LoRA adapters need a single complete tensor dict per ``add_lora``, but
         # the bucketed transport may split one across buckets. Accumulate and
         # apply only after ``is_last``; standard base weights load per bucket.
@@ -477,6 +519,33 @@ class vLLMColocateWorkerExtension:
 
         if lora_sync:
             logger.info("LoRA adapter sync, no post-process needed")
+
+    def activate_policy(self, version: int):
+        """Validate graph storage after waking KV memory, before the server admits requests."""
+        if self._published_version != version:
+            raise RuntimeError("Policy version differs from the worker receipt")
+        runner = self.model_runner
+        manager = getattr(runner, "cudagraph_manager", None)
+        captured = False
+        if manager is not None and manager.needs_capture():
+            model = runner.get_model()
+            storage = tuple(t.data_ptr() for t in (*model.parameters(), *model.buffers()))
+            if storage != self._graph_storage:
+                from vllm.v1.worker.workspace import current_workspace_manager
+
+                manager.release_graphs()
+                # Recapture creates a new CUDA stream. Marlin acquires stream-local locks during warmup.
+                workspace = current_workspace_manager()
+                was_locked = workspace.is_locked()
+                workspace.unlock()
+                try:
+                    runner.capture_model()
+                finally:
+                    if was_locked:
+                        workspace.lock()
+                self._graph_storage = storage
+                captured = True
+        return dict(version=version, recaptured=captured)
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.
