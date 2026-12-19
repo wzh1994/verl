@@ -20,16 +20,44 @@ import torch
 from .bindings import Bindings
 
 
-def bind_humming(model, bindings):
-    """Use the deterministic Humming GEMM schedule on this instance only."""
+def _project(project, x):
+    # A prefix-cache hit can shrink the prefill by a whole page. Keep the
+    # GEMM reduction geometry fixed even for the final partial tile.
+    if x.size(0) <= 2:
+        return project(x)
+    outputs = []
+    for piece in x.split(128):
+        padded = torch.nn.functional.pad(piece, (0, 0, 0, 128 - len(piece)))
+        outputs.append(project(padded)[: len(piece)])
+    return torch.cat(outputs)
+
+
+def _marlin_projection(original):
+    def apply(layer, x, bias=None):
+        return _project(lambda rows: original(layer, rows, bias), x)
+
+    return apply
+
+
+def bind_projections(model, bindings):
+    """Match the GEMM schedules across cold prefill, cache hits and teacher forcing."""
+    from functools import partial
+
     from vllm.model_executor.kernels.linear.mxfp8.humming import HummingMxfp8LinearKernel
+    from vllm.model_executor.kernels.linear.mxfp8.marlin import MarlinMxfp8LinearKernel
     from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import HummingIndexedExperts
+    from vllm.models.deepseek_v4.compressor import DeepseekV4CompressorKVScoreLinear
     from vllm.utils.humming import get_heuristics_config
 
     dense = routed = 0
     for layer in model.modules():
+        if isinstance(layer, DeepseekV4CompressorKVScoreLinear):
+            # The FP32 accumulator bypasses the generic unquantized method.
+            bindings.replace(layer, "forward", partial(_project, layer.forward))
         method = getattr(layer, "quant_method", None)
         kernel = getattr(method, "kernel", None)
+        if isinstance(kernel, MarlinMxfp8LinearKernel):
+            bindings.replace(kernel, "apply_weights", _marlin_projection(kernel.apply_weights))
         if isinstance(kernel, HummingMxfp8LinearKernel):
             options = json.loads(kernel.compute_config)
             options["use_batch_invariant"] = True
@@ -166,7 +194,7 @@ def setup_worker(model):
         state.multipliers.copy_(expected)
         return binding
     with Bindings() as undo:
-        bind_humming(language_model.model, undo)
+        bind_projections(language_model.model, undo)
         undo.callback(state.multipliers.copy_, state.multipliers.clone())
         state.multipliers.copy_(expected)
         if 0 in layers:
