@@ -234,3 +234,23 @@ def test_qwen_fp8_expert_blocks():
         list(quantize_weights([(name, exported[name])]))
     with pytest.raises(ValueError, match="128x128"):
         list(quantize_weights([(name, master[:, :-1])]))
+
+
+def test_qwen_fp8_graph_scales():
+    from verl.utils.megatron.forward_alignment.qwen4_exp_fp8 import refresh_graph_scales
+
+    keys = [("layer", name) for name in ("w13", "w2")]
+    captured = {key: torch.zeros(2, 2) for key in keys}
+    addresses = [value.data_ptr() for value in captured.values()]
+    first, second = keys
+    valid = torch.ones(2, 2)
+    assert not refresh_graph_scales(None, captured)
+    assert not refresh_graph_scales(captured, {first: valid})
+    for invalid in (valid.t(), valid.double(), valid.flatten()):
+        assert not refresh_graph_scales(captured, {first: valid, second: invalid})
+        assert not any(t.count_nonzero() for t in captured.values())
+    for version in (1, 2):
+        current = {first: valid * version, second: valid * (version + 1)}
+        assert refresh_graph_scales(captured, current)
+        assert [value.data_ptr() for value in captured.values()] == addresses
+        assert all(torch.equal(captured[k], current[k]) for k in keys)
