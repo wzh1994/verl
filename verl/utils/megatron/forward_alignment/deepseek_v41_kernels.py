@@ -30,7 +30,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.gpu import attn_utils
 
 from .bindings import Bindings
-from .deepseek_v41_worker import bind_humming, bind_indexer
+from .deepseek_v41_worker import bind_indexer, bind_projections
 from .worker import bind_linears
 
 
@@ -212,7 +212,13 @@ class Runtime:
                 bindings.callback(workspace.reset_workspace_manager)
         bindings.callback(self.close)
         bindings.replace(bindings, "d_experts", lambda block: self.kernels.layers[block].ffn)
-        bindings.replace(bindings, "d_phases", lambda: tuple(p.indices for p in self.phases))
+        bindings.replace(bindings, "d_phases", self.moe_phases)
+
+    def moe_phases(self):
+        """Keep each prompt's expert batches independent of other requests' cache hits."""
+        prefill, *decode = self.phases
+        prompts = prefill.indices.split(prefill.counts)
+        return (*prompts, *(phase.indices for phase in decode))
 
     def _config(self):
         from packaging.version import Version
@@ -270,10 +276,9 @@ class Runtime:
             ):
                 weights = self.bindings.bridge.export_weights([self.model], skip_unsupported_export=False)
                 self._kernels = KernelBank(self.cfg, self.device, weights, self.hooks)
-                if self.bindings.precision == "mixed":
-                    dense, routed = bind_humming(self._kernels, self.hooks)
-                    if not dense or routed != len(self._kernels.layers):
-                        raise RuntimeError("DeepSeek mixed alignment requires Humming MXFP8 and MXFP4 dispatch")
+                dense, routed = bind_projections(self._kernels, self.hooks)
+                if self.bindings.precision == "mixed" and (not dense or routed != len(self._kernels.layers)):
+                    raise RuntimeError("DeepSeek mixed alignment requires Humming MXFP8 and MXFP4 dispatch")
             self.version = self.bindings.version
         return self._kernels
 
