@@ -20,16 +20,17 @@ import torch
 from .bindings import Bindings
 
 
+def pad_rows(x):
+    if len(x) >= 64:
+        return x
+    return torch.cat((x, x.new_zeros((64 - len(x), *x.shape[1:]))))
+
+
 def _project(project, x):
-    # A prefix-cache hit can shrink the prefill by a whole page. Keep the
-    # GEMM reduction geometry fixed even for the final partial tile.
-    if x.size(0) <= 2:
-        return project(x)
-    outputs = []
-    for piece in x.split(128):
-        padded = torch.nn.functional.pad(piece, (0, 0, 0, 128 - len(piece)))
-        outputs.append(project(padded)[: len(piece)])
-    return torch.cat(outputs)
+    # Marlin splits the K reduction differently across rows of a 128-row
+    # tile. Keep the 64-row schedule for every row, even after a page hit.
+    pieces = [project(pad_rows(piece))[: len(piece)] for piece in x.split(64)]
+    return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
 
 
 def _marlin_projection(original):
@@ -39,6 +40,21 @@ def _marlin_projection(original):
     return apply
 
 
+def _marlin_moe(original):
+    def forward(hidden_states, input_ids=None):
+        # Marlin's reduction schedule depends on the set of occupied experts.
+        # Separate the live decode rows so another request cannot change it.
+        if not 1 < len(hidden_states) <= 4:
+            return original(hidden_states, input_ids)
+        rows = []
+        for i in range(len(hidden_states)):
+            ids = input_ids[i : i + 1] if input_ids is not None else None
+            rows.append(original(hidden_states[i : i + 1], ids))
+        return torch.cat(rows)
+
+    return forward
+
+
 def bind_projections(model, bindings):
     """Match the GEMM schedules across cold prefill, cache hits and teacher forcing."""
     from functools import partial
@@ -46,7 +62,9 @@ def bind_projections(model, bindings):
     from vllm.model_executor.kernels.linear.mxfp8.humming import HummingMxfp8LinearKernel
     from vllm.model_executor.kernels.linear.mxfp8.marlin import MarlinMxfp8LinearKernel
     from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import HummingIndexedExperts
+    from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
     from vllm.models.deepseek_v4.compressor import DeepseekV4CompressorKVScoreLinear
+    from vllm.models.deepseek_v41.nvidia.model import DeepseekV4MoE
     from vllm.utils.humming import get_heuristics_config
 
     dense = routed = 0
@@ -54,6 +72,10 @@ def bind_projections(model, bindings):
         if isinstance(layer, DeepseekV4CompressorKVScoreLinear):
             # The FP32 accumulator bypasses the generic unquantized method.
             bindings.replace(layer, "forward", partial(_project, layer.forward))
+        if isinstance(layer, DeepseekV4MoE):
+            quant = layer.experts.routed_experts.quant_method
+            if isinstance(quant.moe_kernel.fused_experts, MarlinExperts):
+                bindings.replace(layer, "_forward_fused_moe", _marlin_moe(layer._forward_fused_moe))
         method = getattr(layer, "quant_method", None)
         kernel = getattr(method, "kernel", None)
         if isinstance(kernel, MarlinMxfp8LinearKernel):
@@ -162,6 +184,36 @@ def _expand_before_engram(layer, args):
         return (hc_expand(args[0], layer.hc_mult), *args[1:])
 
 
+def _bind_mhc(layers, undo):
+    # SM90 selects a different mix below 49 rows. Keep the residual on
+    # the same path for cold and cached prompts. Only mHC sees padding.
+    def pad(module, args, output):
+        return pad_rows(output)
+
+    def attention(module, args):
+        positions, x, *rest = args
+        return positions, x[: len(positions)], *rest
+
+    def experts(module, args):
+        x, ids, *rest = args
+        return x[: len(ids)], ids, *rest
+
+    def finish(module, args, outputs):
+        count = len(args[1])
+        return tuple(t[:count] if t is not None else None for t in outputs)
+
+    undo.callback(layers[0].engram.register_forward_hook(pad).remove)
+    for layer in layers:
+        # Overlap uses the unpadded position count and may wait for a
+        # stream that the padded mHC path never enters during graph capture.
+        undo.replace(layer, "mhc_stream", None)
+        undo.callback(layer.attn.register_forward_pre_hook(attention).remove)
+        undo.callback(layer.attn.register_forward_hook(pad).remove)
+        undo.callback(layer.ffn.register_forward_pre_hook(experts).remove)
+        undo.callback(layer.ffn.register_forward_hook(pad).remove)
+    undo.callback(layers[-1].register_forward_hook(finish).remove)
+
+
 def setup_worker(model):
     """Restore the checkpoint hash in place. Close the returned stack to unbind."""
     language_model = getattr(model, "language_model", model)
@@ -200,6 +252,7 @@ def setup_worker(model):
         if 0 in layers:
             hook = language_model.model.layers[0].register_forward_pre_hook(_expand_before_engram)
             undo.callback(hook.remove)
+            _bind_mhc(language_model.model.layers, undo)
         for layer in language_model.model.layers:
             indexer = layer.attn.indexer
             if indexer is not None:

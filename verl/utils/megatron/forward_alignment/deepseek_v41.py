@@ -20,6 +20,7 @@ from itertools import accumulate
 import torch
 
 from .deepseek_v41_kernels import Runtime
+from .deepseek_v41_worker import pad_rows
 from .replay import replay
 
 
@@ -193,11 +194,9 @@ def _output(module, runtime):
     runtime.bindings.replace(module, "forward", forward)
 
 
-def _hyper(layer, norm, shifted, runtime):
+def _hyper(layer, norm, runtime):
     from megatron.bridge.models.deepseek.deepseek_v41.modeling import kernels, ops
-    from vllm.model_executor.kernels.mhc.tilelang import mhc_post_tilelang
-    from vllm.models.deepseek_v41.nvidia.ops.mhc import _ampere_mhc, mhc_pre_delayed_ampere
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import mhc_post_collapse
+    from vllm.model_executor.kernels.mhc.tilelang import mhc_post_tilelang, mhc_pre_delayed_tilelang
 
     hc = layer.hyper_connection
     n = hc.n
@@ -207,8 +206,9 @@ def _hyper(layer, norm, shifted, runtime):
 
     def collapse(x, pre):
         scales = torch.cat((hc.alpha_pre, hc.alpha_post, hc.alpha_res))
-        post, comb, hidden, following = mhc_pre_delayed_ampere(
-            x.view(len(x), n, -1),
+        count = len(x)
+        post, comb, hidden, following = mhc_pre_delayed_tilelang(
+            pad_rows(x.view(count, n, -1)),
             hc.mapping_proj.weight,
             scales,
             hc.bias,
@@ -217,11 +217,11 @@ def _hyper(layer, norm, shifted, runtime):
             hc.eps,
             2.0,
             hc.sinkhorn_iterations,
-            pre_mix=pre,
+            pre_mix=pad_rows(pre),
             norm_weight=norm.weight,
             norm_eps=hc.norm_eps,
         )
-        return hidden, following, post.squeeze(-1), comb
+        return hidden[:count], following[:count], post[:count].squeeze(-1), comb[:count]
 
     def native_pre(x, pre):
         following, post, comb = impl.hyper_connection_mixes(
@@ -241,12 +241,7 @@ def _hyper(layer, norm, shifted, runtime):
 
     def mix(y, x, post, comb):
         residual = x.view(len(x), n, -1)
-        # Between sublayers the worker fuses the stream update with the
-        # next collapse. The final update always uses the standalone kernel.
-        if shifted and _ampere_mhc(residual, norm.weight):
-            mixed, _, _ = mhc_post_collapse(y, residual, post, comb, None, norm.weight, hc.norm_eps)
-        else:
-            mixed = mhc_post_tilelang(y, residual, post.unsqueeze(-1), comb)
+        mixed = mhc_post_tilelang(y, residual, post.unsqueeze(-1), comb)
         return (mixed.flatten(1),)
 
     def fast_pre(x, pre):
@@ -275,11 +270,7 @@ def _hyper(layer, norm, shifted, runtime):
 
 def bind(model, bindings):
     """Install one independent set of kernels per local policy instance."""
-    from vllm.models.deepseek_v41.nvidia.ops.mhc import prepare_ampere_mhc, use_ampere_mhc
-
     runtime = Runtime(model, bindings)
-    if use_ampere_mhc():
-        prepare_ampere_mhc(model.config.hidden_size)
     layers = model.decoder.layers
     for i, layer in enumerate(layers):
         inner = layer.inner_layer
@@ -290,6 +281,5 @@ def bind(model, bindings):
             norm = inner.input_layernorm
         else:
             norm = inner.pre_mlp_layernorm
-        shifted = i + 1 < len(layers) and getattr(layers[i + 1], "engram", None) is None
-        _hyper(layer, norm, shifted, runtime)
+        _hyper(layer, norm, runtime)
     _output(model.decoder.final_norm, runtime)
