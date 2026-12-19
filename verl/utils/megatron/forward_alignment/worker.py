@@ -14,6 +14,7 @@
 
 """Install batch-stable kernels on one vLLM text worker."""
 
+from functools import partial
 from importlib import import_module
 
 import torch
@@ -25,6 +26,42 @@ def _linear(layer, x, bias=None):
     from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
 
     return linear_batch_invariant(x, layer.weight, bias)
+
+
+def decode_linear(layer, x, bias=None, *, shapes):
+    """Use a smaller row tile on the worker without changing the reduction over K."""
+    weight = layer.weight
+    tile_n = shapes.get(weight.shape)
+    if (
+        bias is not None
+        or x.ndim != 2
+        or not 1 <= len(x) <= 4
+        or tile_n is None
+        or x.size(1) != weight.size(1)
+        or x.dtype != torch.bfloat16
+        or weight.dtype != x.dtype
+        or x.device != weight.device
+        or not x.is_cuda
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+    ):
+        return _linear(layer, x, bias)
+
+    # setup_worker checks the vLLM version and SM capability before dispatch.
+    from vllm.model_executor.determinism.batch_invariant import matmul_kernel_persistent, num_compute_units
+
+    rows, width = x.shape
+    columns = weight.size(0)
+    transposed = weight.t()
+    output = x.new_empty((rows, columns))
+    sms = num_compute_units(x.device.index)
+    grid = (min(sms, (columns + tile_n - 1) // tile_n),)
+    dims = (rows, columns, width)
+    strides = (*x.stride(), *transposed.stride(), *output.stride(), 1)
+    tile = dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=tile_n, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=3, num_warps=4)
+    flags = dict(NUM_SMS=sms, A_LARGE=False, B_LARGE=False, C_LARGE=False, HAS_BIAS=False)
+    matmul_kernel_persistent[grid](x, transposed, output, None, *dims, *strides, **flags, **tile)
+    return output
 
 
 def _prefill_boundaries():
@@ -79,7 +116,7 @@ def _bounded_fp8_moe(forward):
     return run
 
 
-def bind_linears(model, bindings, linear=_linear):
+def bind_linears(model, bindings, linear=_linear, head_linear=None):
     """Use the same unquantized projection on worker and policy-side inference modules."""
     from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
     from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
@@ -92,7 +129,8 @@ def bind_linears(model, bindings, linear=_linear):
         if (isinstance(layer, LinearBase) and isinstance(layer.quant_method, UnquantizedLinearMethod)) or (
             isinstance(layer, ParallelLMHead) and isinstance(layer.quant_method, UnquantizedEmbeddingMethod)
         ):
-            bindings.replace(layer.quant_method, "apply", linear)
+            method = head_linear if head_linear is not None and isinstance(layer, ParallelLMHead) else linear
+            bindings.replace(layer.quant_method, "apply", method)
         if isinstance(layer, DeepseekV4MoE):
             bindings.replace(layer, "forward", _bounded_moe(layer.forward))
         if isinstance(layer, Qwen4ExpSparseMoeBlock) and isinstance(
@@ -108,7 +146,14 @@ def setup_worker(model, model_type):
     bindings = Bindings()
     try:
         adapter = import_module(f".{model_type}_worker", __package__)
-        bind_linears(model, bindings, getattr(adapter, "decode_linear", _linear))
+        head_linear = None
+        if model_type == "deepseek_v41":
+            import vllm
+            from vllm.platforms import current_platform
+
+            if vllm.__version__.split("+")[0] == "0.35.0" and current_platform.is_device_capability(90):
+                head_linear = partial(decode_linear, shapes={(129280, 5120): 128})
+        bind_linears(model, bindings, getattr(adapter, "decode_linear", _linear), head_linear)
         specific = adapter.setup_worker(model)
         if specific is not None:
             bindings.callback(specific.close)
