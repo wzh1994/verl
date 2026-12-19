@@ -83,3 +83,53 @@ def quantize_weights(weights):
         blocks.div_(scales[:, :, None, :, None]).clamp_(-limit, limit)
         yield name, blocks.to(torch.float8_e4m3fn).reshape_as(value)
         yield name + "_scale_inv", scales
+
+
+def graph_scales(model):
+    """Retain the scale storage read by each captured Triton expert kernel."""
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+    from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
+
+    scales = {}
+    for name, layer in model.named_modules():
+        if not isinstance(layer, RoutedExperts):
+            continue
+        method = layer.quant_method
+        if (
+            type(method) is not Fp8MoEMethod
+            or method.fp8_backend is not Fp8MoeBackend.TRITON
+            or method.experts_cls is not TritonExperts
+            or method.quant_config.activation_scheme != "dynamic"
+            or tuple(method.weight_block_size or ()) != _BLOCK
+            or method.moe_quant_config is None
+        ):
+            return None
+        config = method.moe_quant_config
+        for projection, scale in (("w13", config.w1_scale), ("w2", config.w2_scale)):
+            registered = getattr(layer, f"{projection}_weight_scale_inv", None)
+            if (
+                not isinstance(scale, torch.Tensor)
+                or scale.dtype != torch.float32
+                or not scale.is_contiguous()
+                or not isinstance(registered, torch.Tensor)
+                or registered.device != scale.device
+                or not torch.equal(scale, registered)
+            ):
+                return None
+            scales[name, projection] = scale.detach()
+    return scales or None
+
+
+def refresh_graph_scales(captured, current):
+    """Refill the original graph's private scales only after validating the whole layout."""
+    if not captured or not current or captured.keys() != current.keys():
+        return False
+    for key, old in captured.items():
+        new = current[key]
+        if (old.shape, old.dtype, old.device, old.stride()) != (new.shape, new.dtype, new.device, new.stride()):
+            return False
+    for key, old in captured.items():
+        old.copy_(current[key])
+    return True
