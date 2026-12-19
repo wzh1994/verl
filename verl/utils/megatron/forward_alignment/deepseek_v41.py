@@ -91,9 +91,8 @@ def _attention(module, block, runtime):
                 candidates = bank.candidates.new_full((tokens.size(0), 1, bank.candidates.size(-1)), -1)
             if role.uses_candidates:
                 candidates = layout.sequence(state.candidates).squeeze(1)
-            for phase in runtime.phases:
+            for phase, positions, context in bank.pages.contexts(runtime.phases):
                 ids = phase.indices
-                positions, context = bank.pages.context(phase)
                 if role.compress_ratio and not role.is_index_source:
                     bank.topk[: ids.numel()].copy_(selected.index_select(0, ids))
                 if role.uses_candidates:
@@ -129,11 +128,14 @@ def _attention(module, block, runtime):
     runtime.bindings.replace(module, "forward", forward)
 
 
-def _phased(runtime, run, *inputs):
+def _phased(runtime, run, *inputs, pack_mhc=False):
     """Gather each prefill/decode boundary and restore its packed token order."""
     outputs = []
-    for phase in runtime.phases:
-        rows = phase.indices
+    prefill, *decode = (phase.indices for phase in runtime.phases)
+    # mHC operates independently on each row. Keep its 64-row tile and the prefill boundary.
+    if pack_mhc:
+        decode = torch.cat(decode).split(64)
+    for rows in (prefill, *decode):
         values = run(*(x.index_select(0, rows).squeeze(1) for x in inputs))
         if not outputs:
             outputs = [v.new_zeros(len(inputs[0]), *v.shape[1:]) for v in values]
@@ -245,10 +247,10 @@ def _hyper(layer, norm, runtime):
         return (mixed.flatten(1),)
 
     def fast_pre(x, pre):
-        return _phased(runtime, collapse, x, pre)
+        return _phased(runtime, collapse, x, pre, pack_mhc=True)
 
     def fast_post(*inputs):
-        return _phased(runtime, mix, *inputs)[0]
+        return _phased(runtime, mix, *inputs, pack_mhc=True)[0]
 
     def native_post(y, x, post, comb):
         return impl.mix_streams(y, x, post, comb, n)

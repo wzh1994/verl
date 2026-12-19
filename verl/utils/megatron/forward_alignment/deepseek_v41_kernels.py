@@ -15,6 +15,7 @@
 """Layer-local DeepSeek V4.1 inference kernels for the packed training graph."""
 
 from dataclasses import dataclass
+from functools import partial
 from itertools import accumulate, chain
 
 import torch
@@ -167,6 +168,7 @@ class _Pages:
         first = 1  # block zero is the scheduler's null block
         self.tables = []
         self.by_name = {}
+        self.phases = None
         for group in self.cache.kv_cache_groups:
             size = group.block_size
             count = (cfg.model_config.max_model_len + size - 1) // size
@@ -179,7 +181,17 @@ class _Pages:
                 self.by_name[name] = table, size
             first = end
 
-    def context(self, phase):
+    def contexts(self, phases):
+        # Reuse immutable geometry across layers of the same packed batch.
+        # The vLLM builders write scratch buffers, so run them again for each layer and phase.
+        if phases is not self.phases:
+            self.plans = tuple(self._plan(phase) for phase in phases)
+            self.phases = phases
+        for phase, (positions, build, mapping) in zip(phases, self.plans, strict=True):
+            context = set_forward_context(build(), self.cfg, num_tokens=positions.numel(), slot_mapping=mapping)
+            yield phase, positions, context
+
+    def _plan(self, phase):
         starts, counts = phase.starts, phase.counts
         cu = torch.tensor(tuple(accumulate(counts, initial=0)), dtype=torch.int32)
         lens = torch.tensor([s + n for s, n in zip(starts, counts, strict=True)], dtype=torch.int32)
@@ -192,7 +204,8 @@ class _Pages:
             bases = torch.repeat_interleave(rows[:, 0].long(), cu.diff().to(self.device), output_size=positions.numel())
             slots.append(bases * size + positions)
         slots = torch.stack(slots)
-        metadata = attn_utils.build_attn_metadata(
+        build = partial(
+            attn_utils.build_attn_metadata,
             self.groups,
             len(counts),
             positions.numel(),
@@ -209,7 +222,7 @@ class _Pages:
             is_prefilling=lens == cu.diff(),
         )
         mapping = attn_utils.build_slot_mappings_by_layer(slots, self.cache)
-        return positions, set_forward_context(metadata, self.cfg, num_tokens=positions.numel(), slot_mapping=mapping)
+        return positions, build, mapping
 
 
 class Runtime:
