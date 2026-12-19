@@ -34,6 +34,8 @@ from .deepseek_v41_worker import bind_indexer, bind_projections
 from .moe import release_weights
 from .worker import bind_linears
 
+_MAX_CAPTURE_BYTES = 2 << 30
+
 
 @dataclass(frozen=True)
 class Phase:
@@ -67,6 +69,14 @@ def _phases(batch, device):
     # The last sampled ID is an input to the actor only. Do not insert it into
     # a smaller live decode batch and change the kernel chosen for a scored row.
     yield phase(rows, tuple(n - 1 for n in lengths), (1,) * len(rows))
+
+
+def _operator_weight(name):
+    return name.startswith("layers.") and any(key in name for key in (".attn.", ".ffn.", ".engram."))
+
+
+def _layout(tensor):
+    return tensor.shape, tensor.dtype, tensor.device, tensor.layout
 
 
 class KernelBank(nn.Module):
@@ -110,12 +120,20 @@ class KernelBank(nn.Module):
                 self.layers.append(layer)
 
         mapper = _make_deepseek_v4_weights_mapper("fp4", "weight_scale")
-        selected = (
-            (name, tensor)
-            for name, tensor in weights
-            if name.startswith("layers.") and any(key in name for key in (".attn.", ".ffn.", ".engram."))
-        )
-        pairs = ((name.removeprefix("model."), tensor) for name, tensor in mapper.apply(selected))
+        self.layout = {}
+
+        def selected():
+            size = 0
+            for name, tensor in weights:
+                if _operator_weight(name):
+                    self.layout[name] = _layout(tensor)
+                    size += tensor.nbytes
+                    yield name, tensor
+            # Larger models keep the streaming export on both paths.
+            if size > _MAX_CAPTURE_BYTES:
+                self.layout.clear()
+
+        pairs = ((name.removeprefix("model."), tensor) for name, tensor in mapper.apply(selected()))
         loaded = DeepseekV4Model.load_weights(self, pairs)
         missing = set(dict(self.named_parameters())) - loaded
         if missing:
@@ -204,6 +222,7 @@ class Runtime:
         self.device = next(model.parameters()).device
         self.model, self.bindings = model, bindings
         self.version = self.batch = self._kernels = None
+        self._pending = self._ready_version = None
         self.hooks = Bindings()
         self.cfg = bindings.vllm_config = self._config()
         with set_current_vllm_config(self.cfg):
@@ -215,8 +234,38 @@ class Runtime:
                 workspace.init_workspace_manager(self.device)
                 bindings.callback(workspace.reset_workspace_manager)
         bindings.callback(self.close)
+        bindings.replace(bindings, "capture_weights", self.capture_weights)
         bindings.replace(bindings, "d_experts", lambda block: self.kernels.layers[block].ffn)
         bindings.replace(bindings, "d_phases", self.moe_phases)
+
+    def _discard(self):
+        if self._pending is not None:
+            self._pending.clear()
+        self._pending = self._ready_version = None
+
+    def capture_weights(self, weights):
+        """Keep a private copy of one complete export for the next operator bank."""
+        self._discard()
+        if self.version == self.bindings.version or self._kernels is None or not self._kernels.layout:
+            return weights
+        self._pending = {}
+        return self._capture(weights, self._pending, self._kernels.layout, self.bindings.version)
+
+    def _capture(self, weights, pending, layout, version):
+        try:
+            for name, tensor in weights:
+                if self._pending is pending and _operator_weight(name):
+                    if name in pending or layout.get(name) != _layout(tensor) or version != self.bindings.version:
+                        self._discard()
+                    else:
+                        with torch.inference_mode(False):
+                            pending[name] = tensor.detach().clone(memory_format=torch.contiguous_format)
+                yield name, tensor
+            if self._pending is pending and pending.keys() == layout.keys() and version == self.bindings.version:
+                self._ready_version = version
+        finally:
+            if self._pending is pending and self._ready_version is None:
+                self._discard()
 
     def moe_phases(self):
         """Keep each prompt's expert batches independent of other requests' cache hits."""
@@ -269,6 +318,10 @@ class Runtime:
     @property
     def kernels(self):
         if self.version != self.bindings.version:
+            weights = None
+            if self._ready_version == self.bindings.version:
+                weights = self._pending.items()
+                self._pending = None
             if self._kernels is not None:
                 self.close()
                 self.cfg = self.bindings.vllm_config = self._config()
@@ -278,7 +331,8 @@ class Runtime:
                 set_current_vllm_config(self.cfg),
                 set_default_torch_dtype(torch.bfloat16),
             ):
-                weights = self.bindings.bridge.export_weights([self.model], skip_unsupported_export=False)
+                if weights is None:
+                    weights = self.bindings.bridge.export_weights([self.model], skip_unsupported_export=False)
                 self._kernels = KernelBank(self.cfg, self.device, weights, self.hooks)
                 dense, routed = bind_projections(self._kernels, self.hooks)
                 if self.bindings.precision == "mixed" and (not dense or routed != len(self._kernels.layers)):
@@ -287,6 +341,7 @@ class Runtime:
         return self._kernels
 
     def close(self):
+        self._discard()
         self.hooks.close()
         self.cfg.compilation_config.static_forward_context.clear()
         self._kernels = self.version = self.batch = None
