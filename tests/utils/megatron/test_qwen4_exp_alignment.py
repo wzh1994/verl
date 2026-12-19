@@ -153,6 +153,31 @@ def test_qsa_causal_selection_and_graph():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_qsa_cached_suffix():
+    pytest.importorskip("vllm", minversion="0.35.0")
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
+
+    from verl.utils.megatron.forward_alignment.qwen4_exp import _prefill_rows
+
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("requires SM90")
+    torch.manual_seed(42)
+    rows, suffix = 1100, 19
+    query = torch.randn(rows, 8, 128, dtype=torch.bfloat16, device="cuda")
+    gate = torch.randn_like(query)
+    keys = torch.randn(1, 128, 2, 128, dtype=query.dtype, device=query.device)
+    values = torch.randn_like(keys)
+    selected = torch.arange(129, dtype=torch.int32, device=query.device).repeat(rows, 1)
+    table = selected.new_zeros(1, 1)
+    docs = selected.new_zeros(rows)
+    expected = qsa_sparse_paged_attention(query, keys, values, selected, table, docs, True, output_gate=gate)
+    q, indices, ids, weights = _prefill_rows(2, query[-suffix:], selected[-suffix:], docs[-suffix:], gate[-suffix:])
+    assert not indices[suffix:, -1].any()
+    actual = qsa_sparse_paged_attention(q, keys, values, indices, table, ids, True, output_gate=weights)
+    assert torch.equal(actual[:suffix], expected[-suffix:])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_gdn_gate_decode_tile():
     pytest.importorskip("vllm", minversion="0.35.0")
     from vllm.third_party.flash_linear_attention.ops.layernorm_guard import rmsnorm_fn

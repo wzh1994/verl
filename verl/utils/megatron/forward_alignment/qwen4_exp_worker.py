@@ -16,7 +16,7 @@
 from functools import partial, wraps
 
 from .bindings import Bindings
-from .qwen4_exp import _gdn_norm, _StableSelection
+from .qwen4_exp import _gdn_norm, _prefill_rows, _StableSelection
 
 
 def _stable_indexer(forward):
@@ -26,6 +26,21 @@ def _stable_indexer(forward):
             return forward(*args, **kwargs)
 
     return select
+
+
+def _stable_attention(layer):
+    attend = layer.impl.attend
+
+    @wraps(attend)
+    def run(owner, query, cache, selected, table, docs, prefill, output, gate, valid_counts=None):
+        if prefill and len(query) and valid_counts is None:
+            query, selected, docs, gate = _prefill_rows(layer.num_kv_heads, query, selected, docs, gate)
+        result = output if len(output) == len(query) else output.new_empty(query.shape)
+        attend(owner, query, cache, selected, table, docs, prefill, result, gate, valid_counts)
+        if result is not output:
+            output.copy_(result[: len(output)])
+
+    return run
 
 
 def _combine_and_mix(module, hidden_states, prev_block_output, prev_injection):
@@ -88,6 +103,7 @@ def setup_worker(model):
     import vllm
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
     from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
     from vllm.models.qwen4_exp.nvidia.qsa_indexer import QSAIndexer
     from vllm.platforms import current_platform
 
@@ -102,6 +118,8 @@ def setup_worker(model):
                 undo.replace(module.norm, "forward", partial(_norm, module.norm))
             if isinstance(module, QSAIndexer):
                 undo.replace(module, "forward", _stable_indexer(module.forward))
+            if isinstance(module, Qwen4ExpQSAAttention):
+                undo.replace(module.impl, "attend", _stable_attention(module))
             if isinstance(module, GatedResidual):
                 undo.replace(module, "combine_and_mix", partial(_combine_and_mix, module))
                 # Use identical GEMMs for single-token decode and long prefill.
