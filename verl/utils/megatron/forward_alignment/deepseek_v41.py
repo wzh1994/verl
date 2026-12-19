@@ -128,8 +128,168 @@ def _attention(module, block, runtime):
     runtime.bindings.replace(module, "forward", forward)
 
 
+def _phased(runtime, run, *inputs):
+    """Gather each prefill/decode boundary and restore its packed token order."""
+    outputs = []
+    for phase in runtime.phases:
+        rows = phase.indices
+        values = run(*(x.index_select(0, rows).squeeze(1) for x in inputs))
+        if not outputs:
+            outputs = [v.new_zeros(len(inputs[0]), *v.shape[1:]) for v in values]
+        for dest, value in zip(outputs, values, strict=True):
+            dest.index_copy_(0, rows, value)
+    return tuple(output.unsqueeze(1) for output in outputs)
+
+
+def _engram(module, block, runtime):
+    from megatron.bridge.models.deepseek.deepseek_v41.modeling import ops
+
+    original = module.forward
+    params = tuple(p for p in module.parameters() if p.requires_grad)
+    sizes = module.primes.flatten()
+    offsets = sizes.cumsum(0) - sizes
+
+    def forward(streams, input_ids, layout):
+        # Hash each document separately, then convert table-local rows to
+        # the concatenated address space used by the worker.
+        mapped = module.token_map[input_ids]
+        rows = ops.ngram_hash_rows(mapped, module.multipliers, module.primes, module.pad_id)
+        addresses = layout.sequence(rows + offsets).int()
+
+        def inject(x, ids):
+            layer = runtime.kernels.layers[block].engram
+            layer.prepare_embeddings(ids)
+            y = layer(x.view(len(x), module.n, -1), ids)
+            return (y.flatten(1),)
+
+        def fast(x):
+            return _phased(runtime, inject, x, addresses)[0]
+
+        return replay(fast, lambda x: original(x, input_ids, layout), streams, parameters=params)
+
+    runtime.bindings.replace(module, "forward", forward)
+
+
+def _output(module, runtime):
+    from vllm import _custom_ops
+    from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+
+    original = module.forward
+
+    def collapse(x, pre):
+        hidden = hc_collapse_triton(x.view(len(x), module.n, -1), pre)
+        # The actor has no worker IR dispatch context. Select the same
+        # CUDA implementation that vLLM uses for this BF16 head.
+        output = torch.empty_like(hidden)
+        _custom_ops.rms_norm(output, hidden, module.weight, module.eps)
+        return (output,)
+
+    def fast(x, pre):
+        return _phased(runtime, collapse, x, pre)[0]
+
+    def forward(streams, pre_mix):
+        return replay(fast, original, streams, pre_mix, parameters=(module.weight,))
+
+    runtime.bindings.replace(module, "forward", forward)
+
+
+def _hyper(layer, norm, shifted, runtime):
+    from megatron.bridge.models.deepseek.deepseek_v41.modeling import kernels, ops
+    from vllm.model_executor.kernels.mhc.tilelang import mhc_post_tilelang
+    from vllm.models.deepseek_v41.nvidia.ops.mhc import _ampere_mhc, mhc_pre_delayed_ampere
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import mhc_post_collapse
+
+    hc = layer.hyper_connection
+    n = hc.n
+    impl = kernels if hc.fused else ops
+    normalize = norm.forward
+    params = (*hc.parameters(), *norm.parameters())
+
+    def collapse(x, pre):
+        scales = torch.cat((hc.alpha_pre, hc.alpha_post, hc.alpha_res))
+        post, comb, hidden, following = mhc_pre_delayed_ampere(
+            x.view(len(x), n, -1),
+            hc.mapping_proj.weight,
+            scales,
+            hc.bias,
+            hc.norm_eps,
+            hc.eps,
+            hc.eps,
+            2.0,
+            hc.sinkhorn_iterations,
+            pre_mix=pre,
+            norm_weight=norm.weight,
+            norm_eps=hc.norm_eps,
+        )
+        return hidden, following, post.squeeze(-1), comb
+
+    def native_pre(x, pre):
+        following, post, comb = impl.hyper_connection_mixes(
+            x,
+            hc.mapping_proj(),
+            hc.bias,
+            hc.alpha_pre,
+            hc.alpha_post,
+            hc.alpha_res,
+            n,
+            hc.norm_eps,
+            hc.eps,
+            hc.sinkhorn_iterations,
+        )
+        hidden = normalize(impl.aggregate_streams(x, pre, n))
+        return hidden, following, post, comb
+
+    def mix(y, x, post, comb):
+        residual = x.view(len(x), n, -1)
+        # Between sublayers the worker fuses the stream update with the
+        # next collapse. The final update always uses the standalone kernel.
+        if shifted and _ampere_mhc(residual, norm.weight):
+            mixed, _, _ = mhc_post_collapse(y, residual, post, comb, None, norm.weight, hc.norm_eps)
+        else:
+            mixed = mhc_post_tilelang(y, residual, post.unsqueeze(-1), comb)
+        return (mixed.flatten(1),)
+
+    def fast_pre(x, pre):
+        return _phased(runtime, collapse, x, pre)
+
+    def fast_post(*inputs):
+        return _phased(runtime, mix, *inputs)[0]
+
+    def native_post(y, x, post, comb):
+        return impl.mix_streams(y, x, post, comb, n)
+
+    def update(*inputs):
+        return replay(fast_post, native_post, *inputs)
+
+    def forward(streams, pre_mix, branch, recompute=None):
+        hidden, following, post, comb = replay(fast_pre, native_pre, streams, pre_mix, parameters=params)
+        inputs = branch(hidden), streams, post, comb
+        if recompute is not None and not recompute.is_block_end:
+            return recompute.checkpoint(update, *inputs), following
+        return update(*inputs), following
+
+    # Normalization participates in the same VJP as stream collapse.
+    runtime.bindings.replace(norm, "forward", lambda x: x)
+    runtime.bindings.replace(hc, "forward", forward)
+
+
 def bind(model, bindings):
     """Install one independent set of kernels per local policy instance."""
+    from vllm.models.deepseek_v41.nvidia.ops.mhc import prepare_ampere_mhc, use_ampere_mhc
+
     runtime = Runtime(model, bindings)
-    for block, layer in enumerate(model.decoder.layers[::2]):
-        _attention(layer.inner_layer.self_attention, block, runtime)
+    if use_ampere_mhc():
+        prepare_ampere_mhc(model.config.hidden_size)
+    layers = model.decoder.layers
+    for i, layer in enumerate(layers):
+        inner = layer.inner_layer
+        if i % 2 == 0:
+            if layer.engram is not None:
+                _engram(layer.engram, i // 2, runtime)
+            _attention(inner.self_attention, i // 2, runtime)
+            norm = inner.input_layernorm
+        else:
+            norm = inner.pre_mlp_layernorm
+        shifted = i + 1 < len(layers) and getattr(layers[i + 1], "engram", None) is None
+        _hyper(layer, norm, shifted, runtime)
+    _output(model.decoder.final_norm, runtime)
