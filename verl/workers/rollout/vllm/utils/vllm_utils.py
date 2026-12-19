@@ -511,7 +511,15 @@ class vLLMColocateWorkerExtension:
             else:
                 mtp_load_context = disable_mtp_completeness_check
 
-        with nullcontext() if lora_sync else self._weight_reload_context():
+        # The MXFP4 loader reads the activation override during finish_reload,
+        # after the last IPC bucket. Keep the runner config active through that call.
+        runner_config = self.model_runner.vllm_config
+        reload_config = nullcontext()
+        if not lora_sync and not is_npu_available and getattr(runner_config, "quant_config", None) is not None:
+            from vllm.config import set_current_vllm_config
+
+            reload_config = set_current_vllm_config(runner_config)
+        with reload_config, nullcontext() if lora_sync else self._weight_reload_context():
             with mtp_load_context():
                 receiver.receive_weights(on_bucket_received=on_bucket_received)
             if lora_weights is None:
