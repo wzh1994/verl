@@ -13,7 +13,76 @@
 # limitations under the License.
 """Keep the released Engram hash identity when a text checkpoint renumbers decoder blocks."""
 
-from contextlib import ExitStack
+import torch
+
+from .bindings import Bindings
+
+
+class _StableSelection(torch.overrides.TorchFunctionMode):
+    """Use real vLLM index scores with document-relative, stable tie breaking."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        # Enter the Python body of the registered op so the override applies
+        # only to the final selection. Hopper has distinct source and consumer ops.
+        if func in (torch.ops.vllm.dsv41_hopper_sparse_attn_indexer, torch.ops.vllm.sparse_attn_indexer):
+            from vllm.model_executor.layers.sparse_attn_indexer import sparse_attn_indexer
+            from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.indexer import (
+                dsv41_hopper_sparse_attn_indexer,
+            )
+
+            indexer = (
+                sparse_attn_indexer if func is torch.ops.vllm.sparse_attn_indexer else dsv41_hopper_sparse_attn_indexer
+            )
+            with self:
+                return indexer(*args, **{**(kwargs or {}), "topk_backend": "per_row"})
+        if func is torch.ops._C.top_k_per_row_prefill:
+            scores, start, end, output, _, _, _, k = args
+        elif func is torch.ops._C.top_k_per_row_decode:
+            scores, _, end, output, _, _, _, k = args
+            end = end.flatten()
+            start = torch.zeros_like(end)
+        elif func in (torch.ops._C.cooperative_topk, torch.ops._C.persistent_topk):
+            scores, end, output, _, k, _ = args
+            end = end.flatten()
+            start = torch.zeros_like(end)
+        else:
+            return func(*args, **(kwargs or {}))
+
+        columns = torch.arange(scores.size(1), device=scores.device)
+        visible = (columns >= start[:, None]) & (columns < end[:, None])
+        valid = scores.masked_fill(~visible, -torch.inf)
+        order = valid.argsort(dim=1, descending=True, stable=True)
+        width = min(k, scores.size(1))
+        count = (end - start)[:, None]
+        selected = torch.where(count > k, order[:, :width] - start[:, None], columns[:width])
+        output.fill_(-1)
+        output[:, :width].copy_(torch.where(columns[:width] < count, selected, -1))
+
+
+def bind_indexer(attention, bindings):
+    op = attention.indexer.indexer_op
+    original = op.forward
+    if op.candidate_write:
+        # Short requests bypass the indexer entirely. Discard any slots
+        # left by a preceding request before the source can be bypassed.
+        def clear_candidates(module, args):
+            op.candidate_blocks[: args[0].size(0)].fill_(-1)
+
+        bindings.callback(attention.register_forward_pre_hook(clear_candidates).remove)
+
+    def forward(*args, **kwargs):
+        with _StableSelection():
+            result = original(*args, **kwargs)
+        if op.candidate_write:
+            # The consumer indexes compact slots. Put the candidate blocks
+            # in increasing physical order, retaining trailing -1 padding.
+            blocks = op.candidate_blocks[: args[0].size(0)]
+            sentinel = torch.iinfo(blocks.dtype).max
+            ordered = blocks.masked_fill(blocks < 0, sentinel).sort(dim=-1).values
+            blocks.copy_(ordered.masked_fill_(ordered == sentinel, -1))
+        return result
+
+    bindings.replace(op, "forward", forward)
 
 
 def _expand_before_engram(layer, args):
@@ -56,12 +125,16 @@ def setup_worker(model):
     if binding is not None:
         state.multipliers.copy_(expected)
         return binding
-    with ExitStack() as undo:
+    with Bindings() as undo:
         undo.callback(state.multipliers.copy_, state.multipliers.clone())
         state.multipliers.copy_(expected)
         if 0 in layers:
             hook = language_model.model.layers[0].register_forward_pre_hook(_expand_before_engram)
             undo.callback(hook.remove)
+        for layer in language_model.model.layers:
+            indexer = layer.attn.indexer
+            if indexer is not None:
+                bind_indexer(layer.attn, undo)
         undo.callback(delattr, state, "_verl_engram_binding")
         state._verl_engram_binding = undo.pop_all()
     return state._verl_engram_binding
