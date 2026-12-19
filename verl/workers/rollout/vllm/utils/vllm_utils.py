@@ -435,8 +435,8 @@ class vLLMColocateWorkerExtension:
 
             # Some quantizers replace their kernel during post-processing. Restore the original
             # methods before entering the loader and rebind only after finish_reload completed.
-            # Rebuild graphs on every reload, even when parameter addresses survive. Private
-            # dependencies (e.g. Humming locks) are not part of the model's buffers.
+            # Keep captured FP8 scales alive through reload. Invalidate the graph on failed reloads.
+            previous = self._graph_storage
             self._graph_storage = None
             self._alignment.close()
             with set_current_vllm_config(self.model_runner.vllm_config):
@@ -445,6 +445,8 @@ class vLLMColocateWorkerExtension:
                 self._alignment = setup_worker(self.model_runner.get_model(), config.hf_config.model_type)
             if self._is_engram_model:
                 self._engram_weights_loaded = True
+            self._graph_storage = previous
+            self._publication_precision = precision
             self._published_version = version
             return receipt
         # LoRA adapters need a single complete tensor dict per ``add_lora``, but
@@ -536,23 +538,37 @@ class vLLMColocateWorkerExtension:
         manager = getattr(runner, "cudagraph_manager", None)
         captured = False
         if manager is not None and manager.needs_capture():
-            model = runner.get_model()
-            storage = tuple(t.data_ptr() for t in (*model.parameters(), *model.buffers()))
-            if storage != self._graph_storage:
-                from vllm.v1.worker.workspace import current_workspace_manager
+            import gc
 
+            from vllm.utils.gc_utils import freeze_gc_heap
+            from vllm.v1.worker.workspace import current_workspace_manager
+
+            from .publication import graph_storage, reuse_graph
+
+            workspace = current_workspace_manager()
+            if self._graph_storage is None or not reuse_graph(
+                self._graph_storage, graph_storage(runner, workspace, self._publication_precision)
+            ):
+                self._graph_storage = None
                 manager.release_graphs()
                 # Recapture creates a new CUDA stream. Marlin acquires stream-local locks during warmup.
-                workspace = current_workspace_manager()
                 was_locked = workspace.is_locked()
+                frozen = gc.get_freeze_count()
                 workspace.unlock()
                 try:
                     runner.capture_model()
+                    captured = True
                 finally:
                     if was_locked:
                         workspace.lock()
-                self._graph_storage = storage
-                captured = True
+                    # vLLM 0.35 unfreezes the warmup heap and runs a full collection on capture exit.
+                    if gc.get_freeze_count() < frozen:
+                        if captured:
+                            gc.collect(0)
+                            gc.freeze()
+                        else:
+                            freeze_gc_heap()
+                self._graph_storage = graph_storage(runner, workspace, self._publication_precision)
         return dict(version=version, recaptured=captured)
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):

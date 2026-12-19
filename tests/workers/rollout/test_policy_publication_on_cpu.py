@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl.workers.rollout.vllm.utils.publication import Publication, expected_keys
+from verl.workers.rollout.vllm.utils.publication import Publication, expected_keys, graph_storage, reuse_graph
 
 
 def test_complete_snapshot_retains_the_received_bytes():
@@ -63,3 +63,50 @@ def test_receiver_requires_fp8_scales_from_its_own_manifest(tmp_path):
     config = SimpleNamespace(model=tmp_path, hf_config=SimpleNamespace(model_type="qwen4_exp"))
     assert expected_keys(config, "bf16") == {expert}
     assert expected_keys(config, "fp8") == {expert, expert + "_scale_inv"}
+
+
+def test_graph_reuse_requires_stable_model_workspace_and_cache():
+    class Owner:
+        pass
+
+    model = torch.nn.Linear(4, 4)
+    model.scratch = torch.ones(2, 2)
+    manager = Owner()
+    manager.graphs = {1: Owner()}
+    workspace = Owner()
+    workspace.is_locked = lambda: True
+    workspace._current_workspaces = [torch.empty(2)]
+    workspace._persistent_resources = [{}]
+    workspace._retained = [None]
+    config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp"), quantization=None)
+    runner = SimpleNamespace(
+        get_model=lambda: model,
+        vllm_config=SimpleNamespace(model_config=config),
+        cudagraph_manager=manager,
+        kv_caches=[torch.ones(2)],
+    )
+
+    def storage():
+        return graph_storage(runner, workspace, "bf16")
+
+    captured = storage()
+    model.weight.detach().add_(1)
+    assert reuse_graph(captured, storage())
+    for tensors in (runner.kv_caches, workspace._current_workspaces):
+        old = tensors[0]
+        tensors[0] = old.clone()
+        assert not reuse_graph(captured, storage())
+        tensors[0] = old
+    model.scratch = model.scratch.T
+    assert not reuse_graph(captured, storage())
+    model.scratch = model.scratch.T
+    assert reuse_graph(captured, storage())
+    manager.graphs[1] = Owner()
+    assert not reuse_graph(captured, storage())
+    model.quant_method = Owner()
+    assert storage() is None
+    del model.quant_method
+    workspace._persistent_resources[0]["lock"] = Owner()
+    assert storage() is None
+    del workspace._persistent_resources
+    assert storage() is None
