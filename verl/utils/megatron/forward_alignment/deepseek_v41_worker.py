@@ -11,11 +11,51 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Keep the released Engram hash identity when a text checkpoint renumbers decoder blocks."""
+"""Bind DeepSeek V4.1 worker kernels and restore crop-specific Engram identities."""
+
+import json
 
 import torch
 
 from .bindings import Bindings
+
+
+def bind_humming(model, bindings):
+    """Use the deterministic Humming GEMM schedule on this instance only."""
+    from vllm.model_executor.kernels.linear.mxfp8.humming import HummingMxfp8LinearKernel
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import HummingIndexedExperts
+    from vllm.utils.humming import get_heuristics_config
+
+    dense = routed = 0
+    for layer in model.modules():
+        method = getattr(layer, "quant_method", None)
+        kernel = getattr(method, "kernel", None)
+        if isinstance(kernel, HummingMxfp8LinearKernel):
+            options = json.loads(kernel.compute_config)
+            options["use_batch_invariant"] = True
+            bindings.replace(kernel, "compute_config", json.dumps(options))
+            dense += 1
+
+        moe = getattr(method, "moe_kernel", None)
+        experts = getattr(moe, "fused_experts", None)
+        if not isinstance(experts, HummingIndexedExperts):
+            continue
+        # Both projections cache a schedule and its serialized form. Rebuild
+        # both so a cached stream-K reduction cannot override the new setting.
+        options = dict(experts.compute_config, use_batch_invariant=True)
+        bindings.replace(experts, "compute_config", options)
+        bindings.replace(experts, "compute_config_str", json.dumps(options))
+        for key in ("w13", "w2"):
+            tuning = get_heuristics_config(
+                layer_config=experts.humming_configs[key],
+                use_f16_accum=options["use_f16_accum"],
+                use_batch_invariant=True,
+                gemm_type=experts.humming_gemm_type(),
+            )
+            bindings.replace(experts, f"{key}_tuning_config", tuning)
+            bindings.replace(experts, f"{key}_tuning_config_str", json.dumps(tuning))
+        routed += 1
+    return dense, routed
 
 
 class _StableSelection(torch.overrides.TorchFunctionMode):
@@ -126,6 +166,7 @@ def setup_worker(model):
         state.multipliers.copy_(expected)
         return binding
     with Bindings() as undo:
+        bind_humming(language_model.model, undo)
         undo.callback(state.multipliers.copy_, state.multipliers.clone())
         state.multipliers.copy_(expected)
         if 0 in layers:

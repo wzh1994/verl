@@ -30,7 +30,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.gpu import attn_utils
 
 from .bindings import Bindings
-from .deepseek_v41_worker import bind_indexer
+from .deepseek_v41_worker import bind_humming, bind_indexer
 from .worker import bind_linears
 
 
@@ -270,6 +270,10 @@ class Runtime:
             ):
                 weights = self.bindings.bridge.export_weights([self.model], skip_unsupported_export=False)
                 self._kernels = KernelBank(self.cfg, self.device, weights, self.hooks)
+                if self.bindings.precision == "mixed":
+                    dense, routed = bind_humming(self._kernels, self.hooks)
+                    if not dense or routed != len(self._kernels.layers):
+                        raise RuntimeError("DeepSeek mixed alignment requires Humming MXFP8 and MXFP4 dispatch")
             self.version = self.bindings.version
         return self._kernels
 
