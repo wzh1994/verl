@@ -332,6 +332,8 @@ actor_rollout_ref:
     enable_prefix_caching: true
     external_kv_cache_invalidation: reset
     logprobs_mode: processed_logprobs
+    forward_alignment: ${oc.select:actor_rollout_ref.actor.megatron.forward_alignment.enabled,false}
+    alignment_precision: ${oc.select:actor_rollout_ref.actor.megatron.forward_alignment.precision,bf16}
     scheduling_policy: fcfs
     load_format: dummy
     layered_summon: false
