@@ -168,3 +168,43 @@ def test_gdn_gate_decode_tile():
     )
     parts = [_gdn_norm(weight, 1e-6, "sigmoid", x[i : i + 2], z[i : i + 2]) for i in range(0, len(x), 2)]
     assert torch.equal(torch.cat(parts).view(torch.uint8), expected.view_as(x).view(torch.uint8))
+
+
+def test_qwen_fp8_manifest():
+    from verl.utils.megatron.forward_alignment.qwen4_exp_fp8 import engine_kwargs, expected_keys
+
+    options = engine_kwargs(SimpleNamespace(text_config=SimpleNamespace(num_hidden_layers=2)))
+    config = options["hf_overrides"]["quantization_config"]
+    assert config["weight_block_size"] == [128, 128]
+    assert "language_model.model.layers.1.ple.ple_embedding.ngram_embedding" in config["ignored_layers"]
+    prefix = "model.language_model.layers.1.mlp."
+    routed = {prefix + "experts." + proj for proj in ("gate_up_proj", "down_proj")}
+    source = routed | {prefix + "shared_expert.down_proj.weight", prefix + "gate.weight"}
+    manifest = expected_keys(source)
+    assert manifest - source == {name + "_scale_inv" for name in routed}
+    with pytest.raises(ValueError, match="unquantized"):
+        expected_keys(manifest)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_qwen_fp8_expert_blocks():
+    pytest.importorskip("tilelang")
+    from verl.utils.megatron.forward_alignment.qwen4_exp_fp8 import quantize_weights
+    from verl.workers.qat.kernel.fp8 import fp8_quant
+
+    torch.manual_seed(42)
+    prefix = "model.language_model.layers.0.mlp."
+    name, shared = prefix + "experts.gate_up_proj", prefix + "shared_expert.up_proj.weight"
+    master = torch.randn(2, 256, 384, dtype=torch.bfloat16, device="cuda")
+    master[0, :128, :128] = 0
+    original = master.clone()
+    exported = dict(quantize_weights([(name, master), (shared, master)]))
+    assert exported[shared] is master and torch.equal(master, original)
+    ref, scales = fp8_quant(original)
+    assert scales.shape == (2, 2, 3)
+    assert torch.equal(exported[name + "_scale_inv"], scales)
+    assert torch.equal(exported[name].view(torch.uint8), ref.view(torch.uint8))
+    with pytest.raises(ValueError, match="BF16"):
+        list(quantize_weights([(name, exported[name])]))
+    with pytest.raises(ValueError, match="128x128"):
+        list(quantize_weights([(name, master[:, :-1])]))
