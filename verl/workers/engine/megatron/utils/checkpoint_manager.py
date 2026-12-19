@@ -903,6 +903,12 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         ):
             model_sharded_state_dict = self._build_model_sharded_state_dict(metadata)
 
+        # Core's hybrid optimizer allocates slots with a dummy step that can change the sign
+        # of zero-valued BF16 weights. Initialize it before overwriting the model from disk.
+        optim_sd = None
+        if self.should_load_optimizer and getattr(type(self.bridge), "checkpoint_backend", None) == "mcore-bridge":
+            optim_sd = self._build_optimizer_state_dict(model_sharded_state_dict, metadata, is_loading=True)
+
         # ── Load model weights ──────────────────────────────────────────────
         if self.should_load_dist_ckpt_model or (self.should_load_hf_model and self.peft_cls is not None):
             model_sd = self._maybe_filter_peft_state_dict(dict(model_sharded_state_dict))
@@ -933,7 +939,8 @@ class MegatronCheckpointManager(BaseCheckpointManager):
 
         # ── Load optimizer / LR scheduler ───────────────────────────────────
         if self.should_load_optimizer:
-            optim_sd = self._build_optimizer_state_dict(model_sharded_state_dict, metadata, is_loading=True)
+            if optim_sd is None:
+                optim_sd = self._build_optimizer_state_dict(model_sharded_state_dict, metadata, is_loading=True)
             loaded_optim = load_dist_checkpointing(
                 sharded_state_dict=optim_sd,
                 ckpt_dir=optim_dist_path,
