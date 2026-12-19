@@ -18,12 +18,14 @@ import torch
 from torch import nn
 
 from .bindings import Bindings
+from .moe import release_weights
 from .worker import bind_linears
 
 
 class _QwenExperts(nn.Module):
     def __init__(self, cfg, device, weights, undo):
         super().__init__()
+        undo.callback(release_weights, self)
         from vllm.model_executor.model_loader.utils import process_weights_after_loading
         from vllm.models.qwen4_exp.nvidia.model import (
             Qwen4ExpModel,

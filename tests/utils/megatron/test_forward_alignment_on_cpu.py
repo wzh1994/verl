@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import weakref
 from dataclasses import replace
 
 import pytest
@@ -19,6 +20,7 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from verl.utils.megatron.forward_alignment.bindings import Batch, Bindings
+from verl.utils.megatron.forward_alignment.moe import release_weights
 from verl.utils.megatron.forward_alignment.replay import replay
 from verl.utils.megatron.forward_alignment.scores import Scores, compare_scores
 
@@ -80,6 +82,24 @@ def test_bindings_are_instance_local_and_reversible():
     assert bindings.batch is None
     assert "forward" not in vars(model)
     assert model(1) == 1
+
+
+def test_retired_expert_weights_are_released_without_collecting_shared_caches():
+    retired = torch.nn.Sequential(torch.nn.Linear(2, 1, bias=False))
+    layer = retired[0]
+    layer.weight.weight_loader = layer.forward
+    layer.alias = layer.weight
+    layer.routed_experts = torch.nn.Module()
+    layer.routed_experts.quant_method = {"scale": layer.weight}
+    weight = weakref.ref(layer.weight)
+    cache = torch.nn.Module()
+    cache.register_buffer("cos_sin_cache", torch.ones(2))
+    retired.add_module("rotary", cache)
+    with Bindings() as undo:
+        undo.callback(release_weights, retired)
+        assert layer.weight is weight()
+    assert weight() is None
+    assert cache.cos_sin_cache is not None
 
 
 def test_independent_raw_scores():
