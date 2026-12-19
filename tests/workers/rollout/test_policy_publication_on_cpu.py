@@ -110,3 +110,32 @@ def test_graph_reuse_requires_stable_model_workspace_and_cache():
     assert storage() is None
     del workspace._persistent_resources
     assert storage() is None
+
+
+def test_graph_reuse_checks_captured_storage_and_idle_locks(monkeypatch):
+    from verl.utils.distributed import device
+    from verl.workers.rollout.vllm.utils.publication import GraphStorage, _layout
+
+    stream = SimpleNamespace(synchronize=lambda: None)
+    monkeypatch.setattr(
+        device, "get_torch_device", lambda: SimpleNamespace(synchronize=lambda: None, current_stream=lambda: stream)
+    )
+
+    def snapshot(value):
+        scales = torch.full((2,), value)
+        lock = torch.zeros(4, dtype=torch.int32)
+        return GraphStorage({}, {"scale": scales}, (lock,), (_layout(scales), _layout(lock)))
+
+    captured, current = snapshot(1), snapshot(2)
+    previous = captured.scales["scale"]
+    for lock in (*captured.locks, *current.locks):
+        lock[0] = 1
+        assert not reuse_graph(captured, current)
+        assert previous.tolist() == [1, 1]
+        lock.zero_()
+    assert reuse_graph(captured, current)
+    assert previous.tolist() == [2, 2]
+    current.scales["scale"].fill_(3)
+    captured.scales["scale"] = previous.clone()
+    assert not reuse_graph(captured, current)
+    assert previous.tolist() == [2, 2]

@@ -538,11 +538,16 @@ class vLLMColocateWorkerExtension:
             from .publication import graph_storage, reuse_graph
 
             workspace = current_workspace_manager()
-            if self._graph_storage is None or not reuse_graph(
-                self._graph_storage, graph_storage(runner, workspace, self._publication_precision)
+            # An exception partway through a refresh must force a new capture on recovery.
+            previous = self._graph_storage
+            self._graph_storage = None
+            if previous is not None and reuse_graph(
+                previous, graph_storage(runner, workspace, self._publication_precision)
             ):
-                self._graph_storage = None
+                self._graph_storage = previous
+            else:
                 manager.release_graphs()
+                del previous
                 # Recapture creates a new CUDA stream. Marlin acquires stream-local locks during warmup.
                 was_locked = workspace.is_locked()
                 frozen = gc.get_freeze_count()
