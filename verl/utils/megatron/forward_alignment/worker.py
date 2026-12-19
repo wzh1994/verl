@@ -64,14 +64,15 @@ def _bounded_moe(forward):
 
 
 def _bounded_fp8_moe(forward):
-    # Triton dispatch and reduction tile sizes depend on the number of routed tokens.
-    # Pad even the last tile so decode and cached prefill use the same schedule.
+    # Keep Triton's 128-row schedule for decode and partial prefill. Limit each
+    # launch to the validated two-sequence prefill size to bound temporary buffers.
     def run(hidden_states, already_sequence_parallel=False):
         pieces = []
-        for piece in hidden_states.split(128):
+        for piece in hidden_states.split(4608):
             count = piece.size(0)
-            if count < 128:
-                piece = torch.nn.functional.pad(piece, (0, 0, 0, 128 - count))
+            padding = -count % 128 if count else 128
+            if padding:
+                piece = torch.nn.functional.pad(piece, (0, 0, 0, padding))
             pieces.append(forward(piece, already_sequence_parallel)[:count])
         return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
 

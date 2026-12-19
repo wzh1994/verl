@@ -17,6 +17,95 @@
 
 import json
 from pathlib import Path
+from typing import NamedTuple
+from weakref import ref
+
+import torch
+
+
+class GraphStorage(NamedTuple):
+    signature: dict
+    scales: dict | None
+
+
+def _identity(obj):
+    # A reload can destroy an object and recycle its id. Avoid retaining the entire previous model.
+    return id(obj), ref(obj)
+
+
+def _layout(tensor):
+    if tensor.is_meta or tensor.layout != torch.strided:
+        raise ValueError("Graph storage requires a materialized, strided tensor")
+    return tensor.data_ptr(), tensor.dtype, tensor.device, tensor.shape, tensor.stride()
+
+
+def graph_storage(runner, workspace, precision):
+    """Describe the known Qwen4-Exp vLLM 0.35 graph inputs after capture or wake-up."""
+    try:
+        return _graph_storage(runner, workspace, precision)
+    except (AttributeError, ImportError, TypeError, ValueError):
+        # Unknown vLLM internals invalidate the optimization. Capture with the normal worker.
+        return None
+
+
+def _graph_storage(runner, workspace, precision):
+    config = runner.vllm_config.model_config
+    if config.hf_config.model_type != "qwen4_exp" or precision not in ("bf16", "fp8"):
+        return None
+    manager = getattr(runner, "cudagraph_manager", None)
+    model = runner.get_model()
+    if manager is None or not workspace.is_locked() or not manager.graphs or not runner.kv_caches:
+        return None
+    # Stream-local resources such as Marlin locks need a fresh capture.
+    if any(workspace._persistent_resources) or any(item is not None for item in workspace._retained):
+        return None
+    if config.quantization != ("fp8" if precision == "fp8" else None):
+        return None
+    signature = {
+        "owners": (_identity(manager), _identity(workspace), _identity(model)),
+        "graphs": {key: _identity(graph) for key, graph in manager.graphs.items()},
+        "workspace": [None if t is None else _layout(t) for t in workspace._current_workspaces],
+        "kv": [_layout(t) for t in runner.kv_caches],
+        "weights": {name: _layout(t) for name, t in (*model.named_parameters(), *model.named_buffers())},
+    }
+    for name, layer in model.named_modules():
+        for key, tensor in vars(layer).items():
+            if isinstance(tensor, torch.Tensor):
+                signature[name, key] = _layout(tensor)
+        method = getattr(layer, "quant_method", None)
+        if method is not None:
+            method_type = type(method)
+            if not method_type.__module__.startswith("vllm.") or method_type.__name__ not in {
+                "Qwen4ExpLowLatencyLinearMethod",
+                "Qwen4ExpPLEUnquantizedEmbeddingMethod",
+                "UnquantizedLinearMethod",
+                "UnquantizedEmbeddingMethod",
+                "Fp8MoEMethod" if precision == "fp8" else "UnquantizedFusedMoEMethod",
+            }:
+                return None
+            signature[name, "quant_method"] = _identity(method)
+    scales = None
+    if precision == "fp8":
+        from verl.utils.megatron.forward_alignment.qwen4_exp_fp8 import graph_scales
+
+        scales = graph_scales(model)
+        if not scales:
+            return None
+    return GraphStorage(signature, scales)
+
+
+def reuse_graph(captured, current):
+    if captured is None or current is None or captured.signature != current.signature:
+        return False
+    if captured.scales is None:
+        return current.scales is None
+    from verl.utils.distributed.device import get_torch_device
+    from verl.utils.megatron.forward_alignment.qwen4_exp_fp8 import refresh_graph_scales
+
+    if not refresh_graph_scales(captured.scales, current.scales):
+        return False
+    get_torch_device().current_stream().synchronize()
+    return True
 
 
 def expected_keys(config, precision):
