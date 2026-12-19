@@ -197,6 +197,7 @@ class McoreEngineConfig(EngineConfig):
         override_transformer_config (dict[str, Any]): Override configuration for transformer.
         use_mbridge (bool): Whether to enable bridge-based Megatron model construction.
         bridge_backend (str): Use the NVIDIA provider ("nvidia") or ModelScope mcore-bridge ("mcore").
+        forward_alignment (dict): Opt into instance-local vLLM arithmetic for a text policy.
         use_megatron_fsdp (bool): Whether to use Megatron-FSDP (Zero-3 sharding).
         pad_to_length (bool): Whether to round every packed micro-batch up to a bucket-aligned length.
         pad_to_length_bucket (int): Padding granularity on the global packed sequence.
@@ -233,6 +234,7 @@ class McoreEngineConfig(EngineConfig):
     override_mcore_model_config: dict[str, Any] = field(default_factory=dict)
     use_mbridge: bool = True
     bridge_backend: str = "nvidia"
+    forward_alignment: dict[str, Any] = field(default_factory=lambda: {"enabled": False, "precision": "bf16"})
     use_megatron_fsdp: bool = False
     strategy: str = "megatron"
     qat: QATEngineConfig = field(default_factory=QATEngineConfig)
@@ -243,6 +245,8 @@ class McoreEngineConfig(EngineConfig):
         assert self.strategy == "megatron"
         if self.bridge_backend not in ("nvidia", "mcore"):
             raise ValueError(f"Unsupported Megatron bridge_backend: {self.bridge_backend!r}")
+        if self.forward_alignment.get("enabled") and self.bridge_backend != "mcore":
+            raise ValueError("forward_alignment requires bridge_backend=mcore")
         if self.bridge_backend == "mcore" and (
             self.tensor_model_parallel_size != 1
             or self.pipeline_model_parallel_size != 1

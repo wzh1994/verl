@@ -1,0 +1,107 @@
+# Copyright 2026 Individual Contributor
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from dataclasses import replace
+
+import pytest
+import torch
+from torch.utils.checkpoint import checkpoint
+
+from verl.utils.megatron.forward_alignment.bindings import Batch, Bindings
+from verl.utils.megatron.forward_alignment.replay import replay
+from verl.utils.megatron.forward_alignment.scores import Scores, compare_scores
+
+
+@pytest.mark.parametrize("recompute", [False, True])
+def test_replay_keeps_the_native_vjp(recompute):
+    weight = torch.nn.Parameter(torch.tensor([1.5, -0.75]))
+    frozen = torch.tensor([3.0, -2.0])
+    calls = []
+
+    def native(x):
+        calls.append("native")
+        return x * weight, x * frozen
+
+    def fast(x):
+        calls.append("fast")
+        return x * weight + 4, x * frozen - 1
+
+    def apply(x):
+        return replay(fast, native, x, parameters=(weight,))
+
+    expected = torch.zeros_like(weight)
+    for index in range(2):
+        calls.clear()
+        x = torch.tensor([1.0 + index, -3.5], requires_grad=True)
+        dy = torch.tensor([-0.5, 0.75])
+        dz = torch.tensor([2.0, -0.125])
+        y, z = checkpoint(apply, x, use_reentrant=True) if recompute else apply(x)
+        assert calls == ["fast"]
+        assert torch.equal(y, x * weight + 4)
+        assert torch.equal(z, x * frozen - 1)
+        torch.autograd.backward((y, z), (dy, dz))
+        assert calls == ["fast"] * (1 + recompute) + ["native"]
+        assert torch.equal(x.grad, dy * weight + dz * frozen)
+        expected += dy * x.detach()
+        assert torch.equal(weight.grad, expected)
+        assert frozen.grad is None
+
+
+def test_replay_rejects_stale_parameters():
+    layer = torch.nn.Linear(2, 1, bias=False)
+    y = replay(layer, layer, torch.ones(2), parameters=layer.parameters())
+    with torch.no_grad():
+        layer.weight.add_(1)
+    with pytest.raises(RuntimeError, match="modified by an inplace"):
+        y.backward()
+
+
+def test_bindings_are_instance_local_and_reversible():
+    model = torch.nn.Identity()
+    other = torch.nn.Identity()
+    batch = Batch((1,), (2,), (4,))
+    with pytest.raises(RuntimeError, match="interrupted"), Bindings() as bindings:
+        bindings.replace(model, "forward", lambda x: x + 1)
+        assert model(1) == 2 and other(1) == 1
+        with bindings.request(batch):
+            assert bindings.batch is batch
+            raise RuntimeError("interrupted")
+    assert bindings.batch is None
+    assert "forward" not in vars(model)
+    assert model(1) == 1
+
+
+def test_independent_raw_scores():
+    tokens = torch.tensor([[3, 2, 0], [4, 8, 1]])
+    mask = tokens.ne(0)
+    raw = torch.tensor([[-3.0, -6.0, float("nan")], [-0.5, -0.25, -2.0]])
+    actor = Scores(2, ("first", "second"), tokens, mask, raw)
+    worker = replace(actor, raw=raw.clone())
+    assert compare_scores(actor, worker) == {"tokens": 5, "max_abs": 0, "mean": 0, "std": 0, "kl": 0}
+    wrong = raw.clone()
+    wrong[1, 2] += 0.01
+    for other in (
+        actor,
+        replace(worker, version=1),
+        replace(worker, requests=("second", "first")),
+        replace(worker, tokens=tokens.roll(1, 1)),
+        replace(worker, mask=mask.roll(1, 1)),
+        replace(worker, raw=wrong),
+        replace(worker, raw=raw.clone().fill_diagonal_(float("inf"))),
+    ):
+        with pytest.raises(ValueError):
+            compare_scores(actor, other)
+    empty = torch.zeros_like(mask)
+    with pytest.raises(ValueError):
+        compare_scores(replace(actor, mask=empty), replace(worker, mask=empty))

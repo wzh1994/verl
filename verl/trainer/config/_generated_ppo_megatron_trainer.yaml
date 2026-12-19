@@ -75,6 +75,9 @@ actor_rollout_ref:
       override_mcore_model_config: {}
       use_mbridge: true
       bridge_backend: nvidia
+      forward_alignment:
+        enabled: false
+        precision: bf16
       use_remove_padding: true
       pad_bshd_to_minibatch_max: true
       pad_to_length: false
@@ -284,6 +287,9 @@ actor_rollout_ref:
       override_mcore_model_config: {}
       use_mbridge: ${oc.select:actor_rollout_ref.actor.megatron.use_mbridge,False}
       bridge_backend: ${oc.select:actor_rollout_ref.actor.megatron.bridge_backend,nvidia}
+      forward_alignment:
+        enabled: false
+        precision: bf16
       use_remove_padding: ${oc.select:actor_rollout_ref.actor.megatron.use_remove_padding,True}
       pad_bshd_to_minibatch_max: true
       pad_to_length: ${oc.select:actor_rollout_ref.actor.megatron.pad_to_length,False}
@@ -638,6 +644,9 @@ critic:
     override_mcore_model_config: {}
     use_mbridge: true
     bridge_backend: nvidia
+    forward_alignment:
+      enabled: false
+      precision: bf16
     use_remove_padding: true
     pad_bshd_to_minibatch_max: true
     pad_to_length: false
