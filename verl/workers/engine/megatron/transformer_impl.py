@@ -1072,6 +1072,9 @@ class MegatronEngine(BaseEngine):
             non_merge_lora_sync=non_merge_lora_sync,
             adapter_kwargs=export_kwargs,
         )
+        capture = getattr(self._alignment, "capture_weights", None)
+        if capture is not None:
+            per_tensor_param = capture(per_tensor_param)
 
         if self._qat_enabled:
             per_tensor_param = ((name, tensor) for name, tensor in per_tensor_param if "_quantizer." not in name)
