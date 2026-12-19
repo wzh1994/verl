@@ -13,6 +13,8 @@
 # limitations under the License.
 """Keep the released Engram hash identity when a text checkpoint renumbers decoder blocks."""
 
+from contextlib import ExitStack
+
 
 def _expand_before_engram(layer, args):
     # The 2-D embedding shortcut assumes block zero has no Engram. Expose the
@@ -24,7 +26,7 @@ def _expand_before_engram(layer, args):
 
 
 def setup_worker(model):
-    """Update the existing worker buffer in place, including after a weight reload."""
+    """Restore the checkpoint hash in place. Close the returned stack to unbind."""
     language_model = getattr(model, "language_model", model)
     config = getattr(language_model, "config", None)
     if getattr(config, "model_type", None) != "deepseek_v41":
@@ -50,8 +52,16 @@ def setup_worker(model):
     )
     if state is None or state.multipliers.shape != expected.shape or state.multipliers.dtype != expected.dtype:
         raise ValueError("DeepSeek V4.1 Engram worker layout disagrees with the checkpoint")
-    state.multipliers.copy_(expected)
-    if 0 in layers:
-        first = language_model.model.layers[0]
-        if not hasattr(first, "_verl_engram_hook"):
-            first._verl_engram_hook = first.register_forward_pre_hook(_expand_before_engram)
+    binding = getattr(state, "_verl_engram_binding", None)
+    if binding is not None:
+        state.multipliers.copy_(expected)
+        return binding
+    with ExitStack() as undo:
+        undo.callback(state.multipliers.copy_, state.multipliers.clone())
+        state.multipliers.copy_(expected)
+        if 0 in layers:
+            hook = language_model.model.layers[0].register_forward_pre_hook(_expand_before_engram)
+            undo.callback(hook.remove)
+        undo.callback(delattr, state, "_verl_engram_binding")
+        state._verl_engram_binding = undo.pop_all()
+    return state._verl_engram_binding
