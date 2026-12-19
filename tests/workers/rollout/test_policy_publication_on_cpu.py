@@ -21,6 +21,66 @@ import torch
 from verl.workers.rollout.vllm.utils.publication import Publication, expected_keys, graph_storage, reuse_graph
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_aligned_prefix_lookup_keeps_prefill_and_respects_a_stricter_limit(asynchronous):
+    pytest.importorskip("vllm")
+    from verl.workers.rollout.vllm.utils import aligned_scheduler as aligned
+
+    native = aligned.AsyncScheduler if asynchronous else aligned.Scheduler
+    scheduler = SimpleNamespace(get_scheduler_cls=lambda: native, scheduler_cls=None)
+    cache = SimpleNamespace(enable_prefix_caching=False)
+    config = SimpleNamespace(scheduler_config=scheduler, cache_config=cache)
+    aligned.configure_aligned_scheduler(config, "qwen4_exp")
+    assert scheduler.scheduler_cls is None
+    cache.enable_prefix_caching = True
+    aligned.configure_aligned_scheduler(config, "qwen4_exp")
+    assert issubclass(scheduler.scheduler_cls, native)
+
+    def lookup(request, limit):
+        hit = min(limit, request.cached) // 64 * 64
+        return [], hit, 0
+
+    manager = SimpleNamespace(get_computed_blocks=lookup)
+    instance = object.__new__(scheduler.scheduler_cls)
+    instance.connector = None
+    instance.kv_cache_manager = manager
+    policy = SimpleNamespace(model_type="qwen4_exp")
+    instance.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=policy))
+    for tokens, cached, bound, expected in [
+        (1, 0, None, 0),
+        (2, 0, None, 0),
+        (513, 512, None, 448),
+        (514, 512, None, 512),
+        (514, 320, None, 320),
+        (514, 512, 128, 128),
+        (1601, 1600, None, 1536),
+        (1602, 1600, None, 1600),
+    ]:
+        request = SimpleNamespace(num_tokens=tokens, cached=cached)
+        assert instance._get_local_prefix_cache_hit(request, bound) == ([], expected, 0, False)
+
+    policy.model_type = "deepseek_v41"
+    for tokens, cached, bound, expected in [
+        (66, 64, None, 0),
+        (130, 128, None, 128),
+        (513, 512, None, 384),
+        (514, 512, None, 512),
+        (514, 320, None, 256),
+        (514, 512, 192, 128),
+    ]:
+        request = SimpleNamespace(num_tokens=tokens, cached=cached)
+        assert instance._get_local_prefix_cache_hit(request, bound) == ([], expected, 0, False)
+
+    # A hybrid cache can have no usable shorter prefix. Return the blocks
+    # and shared boundary from the last lookup, even if it misses entirely.
+    manager.get_computed_blocks = lambda request, limit: ([limit], {192: 192, 128: 0}[limit], limit)
+    assert instance._get_local_prefix_cache_hit(SimpleNamespace(num_tokens=194)) == ([128], 0, 128, False)
+
+    scheduler.get_scheduler_cls = lambda: object
+    with pytest.raises(ValueError, match="standard"):
+        aligned.configure_aligned_scheduler(config, "deepseek_v41")
+
+
 def test_complete_snapshot_retains_the_received_bytes():
     keys = {"engram.embed.weight", "engram.embed.scale"}
     tx = Publication(3, keys)

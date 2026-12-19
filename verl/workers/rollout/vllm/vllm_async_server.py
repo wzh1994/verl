@@ -639,6 +639,10 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+        if self.config.forward_alignment and self.config.enable_prefix_caching:
+            from verl.workers.rollout.vllm.utils.aligned_scheduler import configure_aligned_scheduler
+
+            configure_aligned_scheduler(vllm_config, self.model_config.hf_config.model_type)
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group
