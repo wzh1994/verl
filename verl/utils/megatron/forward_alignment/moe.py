@@ -15,8 +15,21 @@
 """Replay the native mixture of experts with the inference kernel's discrete routes."""
 
 import torch
+from torch import nn
 
 from .replay import replay
+
+
+def release_weights(module: nn.Module) -> None:
+    """Release a retired bank's private weights even if vLLM keeps its modules alive."""
+    # Weight loaders can point back to their layer. Buffers such as RoPE caches may be shared.
+    for layer in module.modules():
+        routed = getattr(layer, "routed_experts", None)
+        if routed is not None:
+            # Fused MoE descriptors also retain scales outside the parameter registry.
+            routed.quant_method = None
+        for name, _ in layer.named_parameters(recurse=False, remove_duplicate=False):
+            setattr(layer, name, None)
 
 
 def _moe_forward(layer, get_experts, phases, bindings, *, needs_ids):
