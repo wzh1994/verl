@@ -19,6 +19,7 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from verl.utils.megatron.forward_alignment import worker
 from verl.utils.megatron.forward_alignment.bindings import Batch, Bindings
 from verl.utils.megatron.forward_alignment.moe import release_weights
 from verl.utils.megatron.forward_alignment.replay import replay
@@ -100,6 +101,32 @@ def test_retired_expert_weights_are_released_without_collecting_shared_caches():
         assert layer.weight is weight()
     assert weight() is None
     assert cache.cos_sin_cache is not None
+
+
+@pytest.mark.parametrize(
+    ("boundaries", "expected"),
+    [([], [128]), ([], [128, 1]), ([64], [64, 128, 1]), ([1, 132], [1, 128, 3, 128, 4])],
+)
+def test_expert_and_gate_tiles_follow_document_boundaries(monkeypatch, boundaries, expected):
+    monkeypatch.setattr(worker, "_prefill_boundaries", lambda: boundaries)
+    rows = torch.arange(sum(expected))
+    sizes = []
+
+    def gate(x):
+        sizes.append(len(x))
+        return x, None
+
+    def experts(x, ids, mega_gate_metadata=None):
+        assert torch.equal(x, ids)
+        return gate(x)[0]
+
+    logits, bias = worker._bounded_gate(gate)(rows)
+    assert bias is None and torch.equal(rows, logits) and sizes == expected
+    sizes.clear()
+    assert torch.equal(worker._bounded_moe(experts)(rows, rows), rows) and sizes == expected
+    if len(expected) > 1:
+        with pytest.raises(ValueError, match="bias-free"):
+            worker._bounded_gate(lambda x: (x, x))(rows)
 
 
 def test_independent_raw_scores():

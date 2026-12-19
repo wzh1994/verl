@@ -79,6 +79,32 @@ def _prefill_boundaries():
     return []
 
 
+def _moe_tiles(count, boundaries):
+    begin = 0
+    for end in (*boundaries, count):
+        for start in range(begin, end, 128):
+            yield slice(start, min(start + 128, end))
+        begin = end
+
+
+def _bounded_gate(forward):
+    # Humming already keeps expert reductions batch-invariant. Only the router
+    # projection needs the per-document tile schedule of the actor.
+    def run(x):
+        boundaries = _prefill_boundaries()
+        if not boundaries and len(x) <= 128:
+            return forward(x)
+        pieces = []
+        for span in _moe_tiles(len(x), boundaries):
+            logits, bias = forward(x[span])
+            if bias is not None:
+                raise ValueError("Chunked MoE routing requires a bias-free gate")
+            pieces.append(logits)
+        return torch.cat(pieces), None
+
+    return run
+
+
 def _bounded_moe(forward):
     # Match the actor's per-document tiles and keep decode batched.
     def run(hidden_states, input_ids=None, mega_gate_metadata=None):
@@ -88,13 +114,9 @@ def _bounded_moe(forward):
         if mega_gate_metadata is not None:
             raise ValueError("Chunked MoE requires the single-rank fused router")
         pieces = []
-        begin = 0
-        for end in (*boundaries, hidden_states.size(0)):
-            for start in range(begin, end, 128):
-                span = slice(start, min(start + 128, end))
-                ids = input_ids[span] if input_ids is not None else None
-                pieces.append(forward(hidden_states[span], ids))
-            begin = end
+        for span in _moe_tiles(len(hidden_states), boundaries):
+            ids = input_ids[span] if input_ids is not None else None
+            pieces.append(forward(hidden_states[span], ids))
         return torch.cat(pieces)
 
     return run
@@ -132,7 +154,14 @@ def bind_linears(model, bindings, linear=_linear, head_linear=None):
             method = head_linear if head_linear is not None and isinstance(layer, ParallelLMHead) else linear
             bindings.replace(layer.quant_method, "apply", method)
         if isinstance(layer, DeepseekV4MoE):
-            bindings.replace(layer, "forward", _bounded_moe(layer.forward))
+            from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import HummingIndexedExperts
+
+            method = layer.experts.routed_experts.quant_method
+            kernel = getattr(method, "moe_kernel", None)
+            if isinstance(getattr(kernel, "fused_experts", None), HummingIndexedExperts):
+                bindings.replace(layer.gate, "forward", _bounded_gate(layer.gate.forward))
+            else:
+                bindings.replace(layer, "forward", _bounded_moe(layer.forward))
         if isinstance(layer, Qwen4ExpSparseMoeBlock) and isinstance(
             layer.experts.routed_experts.quant_method, Fp8MoEMethod
         ):
