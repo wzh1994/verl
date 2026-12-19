@@ -79,7 +79,7 @@ def _bounded_fp8_moe(forward):
     return run
 
 
-def bind_linears(model, bindings):
+def bind_linears(model, bindings, linear=_linear):
     """Use the same unquantized projection on worker and policy-side inference modules."""
     from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
     from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
@@ -92,7 +92,7 @@ def bind_linears(model, bindings):
         if (isinstance(layer, LinearBase) and isinstance(layer.quant_method, UnquantizedLinearMethod)) or (
             isinstance(layer, ParallelLMHead) and isinstance(layer.quant_method, UnquantizedEmbeddingMethod)
         ):
-            bindings.replace(layer.quant_method, "apply", _linear)
+            bindings.replace(layer.quant_method, "apply", linear)
         if isinstance(layer, DeepseekV4MoE):
             bindings.replace(layer, "forward", _bounded_moe(layer.forward))
         if isinstance(layer, Qwen4ExpSparseMoeBlock) and isinstance(
@@ -107,8 +107,9 @@ def setup_worker(model, model_type):
         raise ValueError(f"Unsupported forward alignment model: {model_type}")
     bindings = Bindings()
     try:
-        bind_linears(model, bindings)
-        specific = import_module(f".{model_type}_worker", __package__).setup_worker(model)
+        adapter = import_module(f".{model_type}_worker", __package__)
+        bind_linears(model, bindings, getattr(adapter, "decode_linear", _linear))
+        specific = adapter.setup_worker(model)
         if specific is not None:
             bindings.callback(specific.close)
     except BaseException:
