@@ -214,6 +214,54 @@ def _bind_mhc(layers, undo):
     undo.callback(layers[-1].register_forward_hook(finish).remove)
 
 
+def graph_resources(model, precision):
+    """Identify private vLLM 0.35 SM90 tensors read by a captured text decoder."""
+    from vllm.model_executor.kernels.linear.mxfp8.emulation import EmulationMxfp8LinearKernel
+    from vllm.model_executor.kernels.linear.mxfp8.humming import HummingMxfp8LinearKernel
+    from vllm.model_executor.kernels.linear.mxfp8.marlin import MarlinMxfp8LinearKernel
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import HummingIndexedExperts
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+    from vllm.models.deepseek_v41.nvidia.quantization import DeferringMarlinExperts, MarlinMxfp4MoEMethod
+    from vllm.platforms import current_platform
+
+    mixed = precision == "mixed"
+    if precision not in ("bf16", "mixed") or not current_platform.is_device_capability(90):
+        raise ValueError("Unverified DeepSeek graph configuration")
+    linear = HummingMxfp8LinearKernel if mixed else MarlinMxfp8LinearKernel
+    experts = HummingIndexedExperts if mixed else DeferringMarlinExperts
+    fields = ("w1_scale", "w2_scale", "g1_alphas", "g2_alphas") if mixed else ("w1_scale", "w2_scale")
+    kernels, scales, locks = {}, {}, []
+    for name, layer in model.named_modules():
+        method = getattr(layer, "quant_method", None)
+        if method is None or type(method) in (UnquantizedEmbeddingMethod, UnquantizedLinearMethod):
+            continue
+        if type(method) is ModelOptLinearMethod:
+            kernel = method.kernel
+            if type(kernel) not in (linear, EmulationMxfp8LinearKernel):
+                raise ValueError("Unknown MXFP8 kernel")
+            kernels[name] = type(kernel)
+            if type(kernel) is HummingMxfp8LinearKernel:
+                locks.append(kernel.locks.detach())
+        elif type(method) is MarlinMxfp4MoEMethod:
+            fused = method.moe_kernel.fused_experts
+            quant = method.moe_quant_config
+            if type(fused) is not experts or quant is not fused.quant_config:
+                raise ValueError("Unknown MXFP4 expert configuration")
+            if mixed:
+                locks.append(fused.locks.detach())
+            elif quant.g1_alphas is not None or quant.g2_alphas is not None:
+                raise ValueError("Unexpected Marlin expert multiplier")
+            for field in fields:
+                scales[name, field] = getattr(quant, field).detach()
+        else:
+            raise ValueError("Unknown DeepSeek quantization method")
+    if len(kernels) != 27 or len(scales) != 4 * len(fields) or len(locks) != (27 if mixed else 0):
+        raise ValueError("Unknown DeepSeek decoder layout")
+    return kernels, scales, locks
+
+
 def setup_worker(model):
     """Restore the checkpoint hash in place. Close the returned stack to unbind."""
     language_model = getattr(model, "language_model", model)
