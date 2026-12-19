@@ -1,0 +1,57 @@
+# Copyright 2026 Individual Contributor
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Keep the released Engram hash identity when a text checkpoint renumbers decoder blocks."""
+
+
+def _expand_before_engram(layer, args):
+    # The 2-D embedding shortcut assumes block zero has no Engram. Expose the
+    # residual streams to the normal injection path when a crop moves it there.
+    from vllm.models.deepseek_v41.nvidia.ops.mhc import hc_expand
+
+    if args[0].ndim == 2:
+        return (hc_expand(args[0], layer.hc_mult), *args[1:])
+
+
+def setup_worker(model):
+    """Update the existing worker buffer in place, including after a weight reload."""
+    language_model = getattr(model, "language_model", model)
+    config = getattr(language_model, "config", None)
+    if getattr(config, "model_type", None) != "deepseek_v41":
+        return
+    original = getattr(config, "original_layer_ids", None)
+    layers = tuple(getattr(config, "engram_layer_ids", ()) or ())
+    if not original or not layers:
+        return
+    source_layers = tuple(original[layer] for layer in layers)
+    if layers == source_layers:
+        return
+
+    import vllm
+    from packaging.version import Version
+
+    if Version(vllm.__version__).release != (0, 35, 0):
+        raise RuntimeError("DeepSeek V4.1 Engram layer remapping requires vLLM 0.35.0")
+    from vllm.models.deepseek_v41.common.engram import compute_hash_multipliers
+
+    state = language_model.model.engram_hash
+    expected = compute_hash_multipliers(
+        source_layers, config.engram_max_ngram_size, config.engram_compressed_vocab_size
+    )
+    if state is None or state.multipliers.shape != expected.shape or state.multipliers.dtype != expected.dtype:
+        raise ValueError("DeepSeek V4.1 Engram worker layout disagrees with the checkpoint")
+    state.multipliers.copy_(expected)
+    if 0 in layers:
+        first = language_model.model.layers[0]
+        if not hasattr(first, "_verl_engram_hook"):
+            first._verl_engram_hook = first.register_forward_pre_hook(_expand_before_engram)
