@@ -491,7 +491,11 @@ def bind(model, bindings):
 
     def q_phases():
         device = bindings.input_ids.device if bindings.input_ids is not None else next(model.parameters()).device
-        return tuple(rows for rows, _ in _phases(bindings.batch, device))
+        # Qwen experts route each token independently. Pack all valid rows, leaving padding out of replay.
+        batch = bindings.batch
+        starts = list(accumulate(batch.padded_lengths, initial=0))[:-1]
+        spans = [torch.arange(s, s + n, device=device) for s, n in zip(starts, batch.lengths, strict=True)]
+        return (torch.cat(spans),)
 
     bindings.replace(bindings, "q_phases", q_phases)
     for module in model.modules():
