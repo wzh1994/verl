@@ -31,6 +31,7 @@ from vllm.v1.worker.gpu import attn_utils
 
 from .bindings import Bindings
 from .deepseek_v41_worker import bind_indexer, bind_projections
+from .moe import release_weights
 from .worker import bind_linears
 
 
@@ -80,6 +81,7 @@ class KernelBank(nn.Module):
         from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.attention import DeepseekV41HopperAttention
 
         super().__init__()
+        hooks.callback(release_weights, self)
         self.config = text = cfg.model_config.hf_config
         self.quant_config = cfg.quant_config
         self.use_sequence_parallel = False
@@ -98,6 +100,8 @@ class KernelBank(nn.Module):
                 )
                 if layer.attn.indexer is not None:
                     bind_indexer(layer.attn, hooks)
+                    # CustomOp's bound dispatch keeps the retired indexer and its KV pages alive.
+                    hooks.callback(delattr, layer.attn.indexer.indexer_op, "_forward_method")
                 if layout is not None and block in layout.layer_ids:
                     layer.engram = Engram(
                         text, cfg.quant_config, layout, layout.layer_ids.index(block), False, f"{prefix}.engram"
