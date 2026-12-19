@@ -199,6 +199,7 @@ def test_qwen_fp8_manifest():
     from verl.utils.megatron.forward_alignment.qwen4_exp_fp8 import engine_kwargs, expected_keys
 
     options = engine_kwargs(SimpleNamespace(text_config=SimpleNamespace(num_hidden_layers=2)))
+    assert options["linear_backend"] == "auto" and options["moe_backend"] == "triton"
     config = options["hf_overrides"]["quantization_config"]
     assert config["weight_block_size"] == [128, 128]
     assert "language_model.model.layers.1.ple.ple_embedding.ngram_embedding" in config["ignored_layers"]
