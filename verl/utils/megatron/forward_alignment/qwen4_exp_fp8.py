@@ -45,8 +45,14 @@ def engine_kwargs(hf_config):
         "weight_block_size": list(_BLOCK),
         "ignored_layers": ignored,
     }
-    # The Triton expert kernel keeps scales in the serialized FP32 block layout.
-    return {"quantization": "fp8", "hf_overrides": {"quantization_config": config}, "moe_backend": "triton"}
+    # Pin both options so the server's DeepGEMM defaults cannot change the
+    # activation scaling policy for Triton experts. Dense layers stay BF16.
+    return {
+        "quantization": "fp8",
+        "hf_overrides": {"quantization_config": config},
+        "moe_backend": "triton",
+        "linear_backend": "auto",
+    }
 
 
 def expected_keys(keys):
