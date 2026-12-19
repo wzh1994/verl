@@ -26,6 +26,8 @@ import torch
 class GraphStorage(NamedTuple):
     signature: dict
     scales: dict | None
+    locks: tuple = ()
+    private_layouts: tuple = ()
 
 
 def _identity(obj):
@@ -40,7 +42,7 @@ def _layout(tensor):
 
 
 def graph_storage(runner, workspace, precision):
-    """Describe the known Qwen4-Exp vLLM 0.35 graph inputs after capture or wake-up."""
+    """Describe the known vLLM 0.35 graph inputs after capture or wake-up."""
     try:
         return _graph_storage(runner, workspace, precision)
     except (AttributeError, ImportError, TypeError, ValueError):
@@ -50,23 +52,33 @@ def graph_storage(runner, workspace, precision):
 
 def _graph_storage(runner, workspace, precision):
     config = runner.vllm_config.model_config
-    if config.hf_config.model_type != "qwen4_exp" or precision not in ("bf16", "fp8"):
-        return None
     manager = getattr(runner, "cudagraph_manager", None)
     model = runner.get_model()
     if manager is None or not workspace.is_locked() or not manager.graphs or not runner.kv_caches:
         return None
-    # Stream-local resources such as Marlin locks need a fresh capture.
-    if any(workspace._persistent_resources) or any(item is not None for item in workspace._retained):
+    if any(item is not None for item in workspace._retained):
         return None
-    if config.quantization != ("fp8" if precision == "fp8" else None):
+    deepseek = config.hf_config.model_type == "deepseek_v41"
+    if deepseek:
+        source_layers = tuple(config.hf_text_config.original_layer_ids)
+        if config.quantization != "deepseek_v4_fp8" or source_layers != (1, 20, 24, 25):
+            return None
+    elif config.hf_config.model_type != "qwen4_exp" or precision not in ("bf16", "fp8"):
         return None
+    elif any(workspace._persistent_resources) or config.quantization != ("fp8" if precision == "fp8" else None):
+        return None
+    weights = {}
+    for name, tensor in (*model.named_parameters(), *model.named_buffers()):
+        # vLLM keeps disabled vision markers on meta in its text-only V4.1 wrapper.
+        if deepseek and tensor.is_meta and name in ("image_start", "image_end", "image_newline"):
+            continue
+        weights[name] = _layout(tensor)
     signature = {
         "owners": (_identity(manager), _identity(workspace), _identity(model)),
         "graphs": {key: _identity(graph) for key, graph in manager.graphs.items()},
         "workspace": [None if t is None else _layout(t) for t in workspace._current_workspaces],
         "kv": [_layout(t) for t in runner.kv_caches],
-        "weights": {name: _layout(t) for name, t in (*model.named_parameters(), *model.named_buffers())},
+        "weights": weights,
     }
     for name, layer in model.named_modules():
         for key, tensor in vars(layer).items():
@@ -74,6 +86,8 @@ def _graph_storage(runner, workspace, precision):
                 signature[name, key] = _layout(tensor)
         method = getattr(layer, "quant_method", None)
         if method is not None:
+            signature[name, "quant_method"] = _identity(method)
+        if method is not None and not deepseek:
             method_type = type(method)
             if not method_type.__module__.startswith("vllm.") or method_type.__name__ not in {
                 "Qwen4ExpLowLatencyLinearMethod",
@@ -83,7 +97,8 @@ def _graph_storage(runner, workspace, precision):
                 "Fp8MoEMethod" if precision == "fp8" else "UnquantizedFusedMoEMethod",
             }:
                 return None
-            signature[name, "quant_method"] = _identity(method)
+    if deepseek:
+        return _deepseek_storage(runner, model, manager, workspace, precision, signature)
     scales = None
     if precision == "fp8":
         from verl.utils.megatron.forward_alignment.qwen4_exp_fp8 import graph_scales
@@ -94,6 +109,43 @@ def _graph_storage(runner, workspace, precision):
     return GraphStorage(signature, scales)
 
 
+def _deepseek_storage(runner, model, manager, workspace, precision, signature):
+    from verl.utils.megatron.forward_alignment.deepseek_v41_worker import graph_resources
+
+    if manager.capture_stream is None or len(workspace._persistent_resources) != 1:
+        return None
+    kernels, scales, locks = graph_resources(model, precision)
+    signature["kernels"] = kernels
+    signature["stream"] = manager.capture_stream
+    signature["precision"] = precision
+    signature["engram_offsets"] = _layout(model.language_model.model.engram_layout.offsets)
+    for group in (runner.input_buffers, runner.block_tables):
+        for name, value in vars(group).items():
+            if isinstance(value, torch.Tensor):
+                signature[type(group), name] = _layout(value)
+    signature["tables"] = tuple(_layout(t) for t in runner.block_tables.input_block_tables)
+
+    # The Marlin semaphores belong to the stream that captured the graph.
+    resources = workspace._persistent_resources[0]
+    for key, resource in resources.items():
+        if not isinstance(key, tuple) or not key:
+            return None
+        if key[0] == "dsv41_candidate" and isinstance(resource, tuple):
+            signature[key] = tuple(_layout(t) for t in resource)
+        elif key[0] is torch.Tensor and len(key) == 2 and key[1][:1] == ("marlin_locks",):
+            signature[key] = _layout(resource)
+            locks.append(resource.detach())
+        else:
+            return None
+    if precision == "bf16" and (torch.Tensor, ("marlin_locks", manager.capture_stream)) not in resources:
+        return None
+    if not locks or any(t.dtype != torch.int32 or t.ndim != 1 or not t.is_cuda for t in locks):
+        return None
+    signature["locks"] = tuple((t.shape, t.device) for t in locks)
+    layouts = tuple(_layout(t) for t in (*scales.values(), *locks))
+    return GraphStorage(signature, scales, tuple(locks), layouts)
+
+
 def reuse_graph(captured, current):
     if captured is None or current is None or captured.signature != current.signature:
         return False
@@ -102,6 +154,15 @@ def reuse_graph(captured, current):
     from verl.utils.distributed.device import get_torch_device
     from verl.utils.megatron.forward_alignment.qwen4_exp_fp8 import refresh_graph_scales
 
+    if captured.locks:
+        # The server has drained all requests. Keep graph-private Humming locks alive
+        # across reloads, and verify both generations are idle before reusing them.
+        layouts = tuple(_layout(t) for t in (*captured.scales.values(), *captured.locks))
+        if layouts != captured.private_layouts:
+            return False
+        get_torch_device().synchronize()
+        if torch.count_nonzero(torch.cat(captured.locks + current.locks)).item():
+            return False
     if not refresh_graph_scales(captured.scales, current.scales):
         return False
     get_torch_device().current_stream().synchronize()
