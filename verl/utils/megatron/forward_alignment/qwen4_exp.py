@@ -273,6 +273,20 @@ def _qsa(module, hidden, batch, cos_sin):
         return _paged_attention(module, hidden, batch, cos_sin)
 
 
+def _prefill_rows(kv_heads, query, selected, docs, gate):
+    # On SM90 vLLM 0.35 splits K for <=2048 row/head pairs. Keep its
+    # unsplit prefill reduction even when a prefix hit shortens a request.
+    padding = 2048 // kv_heads + 1 - len(query)
+    if padding <= 0:
+        return query, selected, docs, gate
+
+    def extend(tensor):
+        return torch.nn.functional.pad(tensor, (0, 0) * (tensor.ndim - 1) + (0, padding))
+
+    # The last column of each padded selection is its valid count (zero).
+    return extend(query), extend(selected), extend(docs), extend(gate)
+
+
 def _paged_attention(module, hidden, batch, cos_sin):
     from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
     from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
@@ -318,10 +332,14 @@ def _paged_attention(module, hidden, batch, cos_sin):
             )
         packed = selected[rows]
         expand_qsa_block_indices(blocks, pos[rows], visible[rows], ratio, budget, packed)
-        out[rows] = qsa_sparse_paged_attention(
-            q[rows], *kv.chunk(2, dim=-1), packed, table, row_docs, use_prefill_config=prefill, output_gate=gate[rows]
-        )
         selected[rows] = packed
+        query, weights = q[rows], gate[rows]
+        count = len(query)
+        if prefill:
+            query, packed, row_docs, weights = _prefill_rows(kv.shape[2], query, packed, row_docs, weights)
+        out[rows] = qsa_sparse_paged_attention(
+            query, *kv.chunk(2, dim=-1), packed, table, row_docs, use_prefill_config=prefill, output_gate=weights
+        )[:count]
 
     # The last column carries a count. Convert local token ids to the
     # original padded THD coordinate system for the training backward.
