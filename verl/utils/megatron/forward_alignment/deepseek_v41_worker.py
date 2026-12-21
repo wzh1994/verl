@@ -51,7 +51,7 @@ def _attention_layout(x):
 
 
 def _marlin_projection(original, *, capture=False):
-    def project(layer, x, bias=None):
+    def project(layer, x, bias=None, *, defer=False):
         if ".ffn.shared_experts." in layer.prefix:
             # The enclosing MoE already dispatches one document tile at a time.
             return original(layer, x, bias)
@@ -68,13 +68,17 @@ def _marlin_projection(original, *, capture=False):
             for stop in (*boundaries, len(x)):
                 values = x[offset:stop]
                 tail = len(values) % 128
-                if 0 < tail <= 4:
-                    if len(values) > tail:
-                        chunks.append(_project(lambda rows: original(layer, rows, bias), values[:-tail]))
-                    chunks.append(original(layer, values[-tail:], bias))
-                else:
-                    chunks.append(_project(lambda rows: original(layer, rows, bias), values))
+                # Join all projections once. A short suffix uses the
+                # decode schedule and must stay outside the padded tiles.
+                end = len(values) - (tail if tail <= 4 else 0)
+                if end:
+                    for piece in values[:end].split(64):
+                        chunks.append(original(layer, pad_rows(piece), bias)[: len(piece)])
+                if end < len(values):
+                    chunks.append(original(layer, values[end:], bias))
                 offset = stop
+            if defer and len(chunks) > 1:
+                return chunks
             return chunks[0] if len(chunks) == 1 else torch.cat(chunks)
         layout = _attention_layout(x) if ".attn." in layer.prefix else None
         if layout is None:
@@ -94,6 +98,8 @@ def _marlin_projection(original, *, capture=False):
                 if rows % 64:
                     tile = torch.nn.functional.pad(tile, (0, 0, 0, -rows % 64))
                 parts.append(original(layer, tile, bias)[:rows])
+        if defer and len(parts) > 1:
+            return parts
         return parts[0] if len(parts) == 1 else torch.cat(parts)
 
     if not capture:
@@ -103,7 +109,9 @@ def _marlin_projection(original, *, capture=False):
     def apply(layer, x, bias=None):
         if bias is not None or ".ffn." in layer.prefix:
             return project(layer, x, bias)
-        return cache.run(lambda values: project(layer, values), x)
+        # Concatenating the captured tiles also gives the caller private storage.
+        result = cache.run(lambda values: project(layer, values, defer=True), x)
+        return torch.cat(result) if isinstance(result, list) else result
 
     return apply
 
@@ -212,7 +220,7 @@ def _capture_prefill(original, x, input_ids=None, *, pool=None):
         for buffer, value in zip(buffers, inputs, strict=True):
             buffer.copy_(value)
         graph.replay()
-        return result.clone()
+        return result if isinstance(result, list) else result.clone()
 
     return first, graph, run
 

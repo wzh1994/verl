@@ -20,6 +20,55 @@ import torch
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
+def test_marlin_projection_replay_owns_its_joined_tiles(monkeypatch):
+    from verl.utils.megatron.forward_alignment import deepseek_v41_worker as worker
+
+    layout = SimpleNamespace(
+        num_decode_tokens=0, num_decodes=0, num_prefills=2, query_start_loc_cpu=torch.tensor([0, 129, 261])
+    )
+    monkeypatch.setattr(worker, "_attention_layout", lambda rows: layout)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        values = torch.arange(522, device="cuda").view(261, 2)
+        for prefix in ("block.attn.wq_b", "block.engram.proj"):
+            layer = SimpleNamespace(prefix=prefix)
+            run = worker._marlin_projection(lambda layer, rows, bias: rows * 2, capture=True)
+            assert torch.equal(run(layer, values), values * 2)
+            previous = run(layer, values + 1)
+            assert torch.equal(run(layer, values + 2), (values + 2) * 2)
+            assert torch.equal(previous, (values + 1) * 2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_marlin_grouped_blocks_match_separate_alignment():
+    from verl.utils.megatron.forward_alignment.deepseek_v41_marlin import _extend_blocks, _group_blocks
+
+    for routes in (
+        [15, 2, 7, 5, 9, 0],
+        list(reversed(range(12))),
+        [4, 9, 2, 11, 5, 1] * 3,
+        [2] * 10 + [3] * 8 + [15, 4, -1, 0, 4, 16],
+    ):
+        ordered, experts = [], []
+        for expert in range(16):
+            slots = [i for i, value in enumerate(routes) if value == expert]
+            experts.extend([expert] * ((len(slots) + 7) // 8))
+            ordered.extend(slots + [len(routes)] * (-len(slots) % 8))
+        topk = torch.tensor(routes, device="cuda", dtype=torch.int32)
+        inputs = [topk.new_tensor(values) for values in (ordered, experts, [len(ordered)])]
+        capacity = 64
+        expected = [topk.new_empty(n) for n in (8 * capacity, capacity, 2)]
+        actual = [torch.empty_like(t) for t in expected]
+        up, down = {6: (2, 2), 12: (3, 4)}.get(len(routes), (3, 3))
+        shape = (len(routes), 2304, 5120, up * 132, down * 132, capacity)
+        _extend_blocks[(1,)](*inputs, *expected, *shape)
+        _group_blocks[(capacity,)](topk, *actual, *shape, num_warps=1)
+        for got, want in zip(actual, expected, strict=True):
+            assert torch.equal(got, want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
 def test_marlin_prefill_gate_replay_preserves_residual(monkeypatch):
     from verl.utils.megatron.forward_alignment import deepseek_v41_worker as worker
     from verl.utils.megatron.forward_alignment import worker as common
