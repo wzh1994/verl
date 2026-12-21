@@ -15,6 +15,7 @@
 import weakref
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from verl.utils.megatron.forward_alignment import deepseek_v41_worker as worker
@@ -72,19 +73,25 @@ def test_marlin_retires_previous_tile_outside_capture(monkeypatch):
     layout = SimpleNamespace(num_prefills=1, num_decodes=0, query_start_loc_cpu=torch.tensor([0, 128]))
     monkeypatch.setattr(worker, "_attention_layout", lambda x: layout)
     capturing = False
+    stream = 1
     device = SimpleNamespace(
-        current_stream=lambda: SimpleNamespace(__cuda_stream__=lambda: (0, 1)),
+        current_stream=lambda: SimpleNamespace(__cuda_stream__=lambda: (0, stream)),
         is_current_stream_capturing=lambda: capturing,
     )
     monkeypatch.setattr(worker, "get_torch_device", lambda: device)
     graphs = []
+    pools = []
 
-    def capture(original, rows, ids):
+    def capture(original, rows, ids, *, pool):
         def replay(values, tokens):
             return original(values, tokens)
 
+        index = len(graphs)
+        if pool is not None:
+            assert graphs[pool]() is None
+        pools.append(pool)
         graphs.append(weakref.ref(replay))
-        return original(rows, ids), replay
+        return original(rows, ids), SimpleNamespace(pool=lambda: index), replay
 
     monkeypatch.setattr(worker, "_capture_prefill", capture)
     run = worker._marlin_moe(lambda x, ids: x + ids)
@@ -98,3 +105,34 @@ def test_marlin_retires_previous_tile_outside_capture(monkeypatch):
     capturing = False
     run(tile, tile)
     assert len(graphs) == 2 and graphs[0]() is None
+
+    # Fill the three slots, then reuse only the oldest slot's pool.
+    layout.num_prefills = 2
+    for offset in (8, 16, 24):
+        layout.query_start_loc_cpu = torch.tensor([0, offset, 128])
+        run(tile, tile)
+    assert pools == [None, None, None, None, 1]
+    stream = 2
+    run(tile, tile)
+    assert len(graphs) == 6 and pools[-1] is None
+
+
+def test_marlin_gate_workspace_cleanup_on_capture_failure(monkeypatch):
+    events = []
+
+    def fail():
+        events.append("end")
+        raise RuntimeError("capture failed")
+
+    graph = SimpleNamespace(capture_begin=lambda **kwargs: events.append("begin"), capture_end=fail)
+    monkeypatch.setattr(worker, "get_torch_device", lambda: SimpleNamespace(CUDAGraph=lambda: graph))
+    monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", lambda: events.append("clear"), raising=False)
+    rows = torch.arange(36)
+    with pytest.raises(RuntimeError, match="capture failed"):
+        worker._capture_prefill(torch.add, rows, rows)
+    assert events == ["clear", "begin", "end", "clear"]
+
+    events.clear()
+    with pytest.raises(RuntimeError, match="capture failed"):
+        worker._capture_prefill(torch.neg, rows)
+    assert events == ["begin", "end"]

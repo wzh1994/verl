@@ -14,6 +14,7 @@
 """Bind DeepSeek V4.1 worker kernels and restore crop-specific Engram identities."""
 
 import json
+from contextlib import ExitStack
 from itertools import pairwise
 
 import torch
@@ -189,17 +190,23 @@ def _humming_projection(kernel, options, shared):
     return apply
 
 
-def _capture_prefill(original, *inputs):
+def _capture_prefill(original, x, input_ids=None, *, pool=None):
     """Capture a complete projection or FFN locally to this worker binding."""
+    inputs = (x,) if input_ids is None else (x, input_ids)
     # Warm this shape on vLLM's stream, which owns the Marlin locks.
     first = original(*inputs)
     buffers = tuple(torch.empty_like(value) for value in inputs)
     graph = get_torch_device().CUDAGraph()
-    graph.capture_begin(capture_error_mode="thread_local")
-    try:
+    with ExitStack() as capture:
+        if input_ids is not None:
+            # Give the MoE router's split-K GEMM a workspace in this graph's
+            # pool. Evicting another graph can free the eager cuBLAS workspace
+            # and leave replay writing partial sums into a live mHC residual.
+            torch._C._cuda_clearCublasWorkspaces()
+            capture.callback(torch._C._cuda_clearCublasWorkspaces)
+        graph.capture_begin(pool=pool, capture_error_mode="thread_local")
+        capture.callback(graph.capture_end)
         result = original(*buffers)
-    finally:
-        graph.capture_end()
 
     def run(*inputs):
         for buffer, value in zip(buffers, inputs, strict=True):
@@ -207,7 +214,7 @@ def _capture_prefill(original, *inputs):
         graph.replay()
         return result.clone()
 
-    return first, run
+    return first, graph, run
 
 
 class _PrefillGraphs:
@@ -239,11 +246,18 @@ class _PrefillGraphs:
             lengths,
         )
         if key not in self.graphs:
+            pool = None
             if len(self.graphs) == 3:
-                del self.graphs[next(iter(self.graphs))]
-            result, self.graphs[key] = _capture_prefill(original, *inputs)
+                oldest = next(iter(self.graphs))
+                # Drop the replay buffers but keep the retired graph's pool
+                # alive until its replacement takes ownership on the same stream.
+                retired = self.graphs.pop(oldest)[0]
+                if oldest[0] == key[0]:
+                    pool = retired.pool()
+            result, graph, replay = _capture_prefill(original, *inputs, pool=pool)
+            self.graphs[key] = graph, replay
             return result
-        return self.graphs[key](*inputs)
+        return self.graphs[key][1](*inputs)
 
 
 def _marlin_moe(original):
