@@ -12,25 +12,83 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import sys
+from importlib import metadata
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from verl.workers.engine.megatron.models.backends import create_backend
-from verl.workers.engine.megatron.models.mcore_backend import validate_mcore_runtime
+from verl.workers.engine.megatron.models.mcore_backend import MCoreBackend, validate_mcore_runtime
+
+
+def test_mcore_runtime_legacy_core_has_no_bundled_bridge():
+    with (
+        patch("megatron.core.package_info.__version__", "0.19.2"),
+        patch.object(metadata, "requires", return_value=["megatron-core>=0.18,<0.21"]),
+        patch.object(metadata, "version", return_value="0.6.2"),
+    ):
+        validate_mcore_runtime()
+
+
+def test_mcore_runtime_checks_installed_bridge_requirements():
+    with (
+        patch("megatron.core.package_info.__version__", "0.22.0"),
+        patch.object(metadata, "requires", return_value=["megatron_core>=0.18,<0.21"]),
+        pytest.raises(RuntimeError, match="Installed mcore-bridge requires"),
+    ):
+        validate_mcore_runtime()
+    requirements = ["megatron-core>=0.18,!=0.21.*,<=0.22.0", 'megatron-core<0.21; python_version < "3"']
+    with (
+        patch("megatron.core.package_info.__version__", "0.22.0"),
+        patch.object(metadata, "requires", return_value=requirements),
+        patch.object(metadata, "version", side_effect=metadata.PackageNotFoundError),
+    ):
+        validate_mcore_runtime()
 
 
 def test_reject_unverified_core_and_external_bridge():
-    with patch("megatron.core.package_info.__version__", "0.19.2"), pytest.raises(RuntimeError, match="0.22.0"):
+    with patch("megatron.core.package_info.__version__", "0.21.0"), pytest.raises(RuntimeError, match="0.22.0"):
         validate_mcore_runtime()
     with (
         patch("megatron.core.package_info.__version__", "0.22.0"),
-        patch("importlib.metadata.version", return_value="0.6.2"),
+        patch.object(metadata, "requires", return_value=["megatron-core>=0.18,!=0.21.*,<=0.22.0"]),
+        patch.object(metadata, "version", return_value="0.6.2"),
         pytest.raises(RuntimeError, match="bundled"),
     ):
         validate_mcore_runtime()
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_tied_hf_export_preserves_source_only_weights(tmp_path, sharded):
+    source = tmp_path / "source"
+    source.mkdir()
+    keys = ["model.embed_tokens.weight", "lm_head.weight", "extra.weight"]
+    if sharded:
+        files = {key: f"shard-{i}.safetensors" for i, key in enumerate(keys)}
+        (source / "model.safetensors.index.json").write_text(json.dumps({"weight_map": files}))
+    else:
+        files = dict.fromkeys(keys, "model.safetensors")
+        save_file({key: torch.ones(1) for key in keys}, source / "model.safetensors")
+
+    def check_source(models, path, *, save_missing_weights):
+        index = Path(save_missing_weights) / "model.safetensors.index.json"
+        assert json.loads(index.read_text())["weight_map"] == {
+            key: str(source / files[key]) for key in ("model.embed_tokens.weight", "extra.weight")
+        }
+
+    bridge = MagicMock(hf_lm_head_key="lm_head.weight")
+    bridge.save_weights.side_effect = check_source
+    backend = MCoreBackend.__new__(MCoreBackend)
+    backend.model_path = str(source)
+    backend.config = SimpleNamespace(bridge=bridge, untie_embeddings_and_output_weights=False)
+    backend.save_hf_weights([], tmp_path / "output", strict=True)
+    bridge.save_weights.assert_called_once()
 
 
 @pytest.mark.parametrize("value_model,mtp", [(True, False), (False, True)])
@@ -47,10 +105,16 @@ def test_nvidia_provider_and_export(value_model, mtp):
     provider.num_layers = 2
     provider.csa_compress_ratios = [4, 128, 4]
     provider.mtp_num_layers = 1
-    with patch("verl.workers.engine.megatron.models.bridge.AutoBridge.from_hf_pretrained", return_value=bridge):
+    # This test also runs with Core 0.19.2 and only the ModelScope distribution.
+    auto_bridge = MagicMock()
+    auto_bridge.from_hf_pretrained.return_value = bridge
+    with patch.dict(
+        sys.modules, {"verl.workers.engine.megatron.models.bridge": SimpleNamespace(AutoBridge=auto_bridge)}
+    ):
         backend = create_backend(
             "nvidia", model_config=config, dtype=torch.bfloat16, provider_overrides={}, enable_routing_replay=True
         )
+    auto_bridge.from_hf_pretrained.assert_called_once_with("model", trust_remote_code=False)
     overrides = {"moe_enable_routing_replay": True}
     if value_model:
         overrides["share_embeddings_and_output_weights"] = False

@@ -14,18 +14,43 @@
 
 """ModelScope adapter for single-rank text policies and full HF weight transfer."""
 
+import json
 from importlib import metadata
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from packaging.version import Version
+from safetensors import safe_open
 
 
 def validate_mcore_runtime():
-    """The bundled Bridge and the external NVIDIA package share a Python namespace."""
+    """Check the loaded Core against the adapter and the installed ModelScope distribution."""
     from megatron.core.package_info import __version__
 
-    if Version(__version__).public != "0.22.0":
-        raise RuntimeError(f"bridge_backend=mcore requires Megatron Core 0.22.0, found {__version__}")
+    core = Version(__version__)
+    if core.public not in ("0.19.2", "0.22.0"):
+        raise RuntimeError(f"bridge_backend=mcore requires Megatron Core 0.19.2 or 0.22.0, found {core}")
+
+    # ModelScope revisions with the same version string declare different Core ranges.
+    try:
+        requirements = metadata.requires("mcore-bridge")
+    except metadata.PackageNotFoundError as exc:
+        raise RuntimeError("Install mcore-bridge to use bridge_backend=mcore") from exc
+    for requirement in map(Requirement, requirements or ()):
+        if canonicalize_name(requirement.name) != "megatron-core":
+            continue
+        if requirement.marker and not requirement.marker.evaluate():
+            continue
+        if core not in requirement.specifier:
+            raise RuntimeError(f"Installed mcore-bridge requires {requirement}, found Megatron Core {core}")
+
+    # Only the newer Core provides megatron.bridge itself. Installing both owners
+    # of this namespace can overwrite files, even when pip accepts the versions.
+    if core.public == "0.19.2":
+        return
     try:
         metadata.version("megatron-bridge")
     except metadata.PackageNotFoundError:
@@ -110,7 +135,26 @@ class MCoreBackend:
         self.config.bridge.load_weights(models, path)
 
     def save_hf_weights(self, models, path, *, strict):
-        self.config.bridge.save_weights(models, path, save_missing_weights=self.model_path)
+        bridge = self.config.bridge
+        if self.config.untie_embeddings_and_output_weights:
+            bridge.save_weights(models, path, save_missing_weights=self.model_path)
+            return
+
+        # The bridge exports tied weights once. Restoring a duplicate head from
+        # the original checkpoint would silently pair it with an updated embedding.
+        # Keep every other source-only tensor available via a temporary HF index.
+        source = Path(self.model_path).resolve()
+        index = source / "model.safetensors.index.json"
+        if index.exists():
+            weights = json.loads(index.read_text())["weight_map"]
+        else:
+            with safe_open(source / "model.safetensors", framework="pt") as tensors:
+                weights = dict.fromkeys(tensors.keys(), "model.safetensors")
+        weights.pop(bridge.hf_lm_head_key, None)
+        weight_map = {key: str(source / filename) for key, filename in weights.items()}
+        with TemporaryDirectory() as directory:
+            (Path(directory) / index.name).write_text(json.dumps({"weight_map": weight_map}))
+            bridge.save_weights(models, path, save_missing_weights=directory)
 
     def iter_weights(self, models, *, adapter_only, non_merge_lora_sync, adapter_kwargs):
         if adapter_only or non_merge_lora_sync or adapter_kwargs:
