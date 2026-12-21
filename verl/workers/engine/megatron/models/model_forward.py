@@ -128,6 +128,7 @@ def gptmodel_forward_model_engine(
     router_padding_mask: torch.Tensor | None = None,
     mtp_loss_normalization_factor: float | None = None,
     position_ids: torch.Tensor | None = None,
+    alignment=None,
 ):
     """Default forward pass for GPT models with sequence packing (THD)."""
 
@@ -196,6 +197,14 @@ def gptmodel_forward_model_engine(
         model_kwargs["labels"] = args["label"].contiguous()
         model_kwargs["loss_mask"] = args["loss_mask"].contiguous()
 
+    if alignment is not None:
+        mask = logits_processor_args.get("response_attention_mask")
+        alignment.begin_batch(
+            input_ids,
+            packed_seq_params,
+            mask if mask is not None else logits_processor_args["loss_mask"],
+            input_ids_rmpad,
+        )
     if logits_processor_args and "loss_mask" in logits_processor_args:
         logits_processor_args.pop("loss_mask")
     if logits_processor_args and "response_attention_mask" in logits_processor_args:

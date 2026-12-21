@@ -16,6 +16,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -229,6 +230,9 @@ class vLLMHttpServer:
         self.nnodes = nnodes
         # model weights version, set by ServerAdapter when update weights.
         self.global_steps = None
+        self._publishing = None
+        self._published = None
+        self._policy_ready = False
         self._warned_missing_spec_decode_stats = False
 
         # vLLM's pause stops requests being scheduled but still accepts them, and a request
@@ -405,6 +409,28 @@ class vLLMHttpServer:
             set_expandable_segments(True)
 
         hf_overrides = self._apply_quantization()
+        if self.config.forward_alignment:
+            precision = self.config.alignment_precision
+            hf_config = self.model_config.hf_config
+            if hf_config.model_type == "qwen4_exp" and precision in ("bf16", "fp8"):
+                engine_kwargs.update(language_model_only=True, gdn_prefill_backend="triton")
+                if precision == "fp8":
+                    from verl.utils.megatron.forward_alignment.qwen4_exp_fp8 import engine_kwargs as fp8_options
+
+                    options = fp8_options(hf_config)
+                    hf_overrides.update(options.pop("hf_overrides"))
+                    engine_kwargs.update(options)
+            elif hf_config.model_type == "deepseek_v41" and precision in ("bf16", "mixed"):
+                backend = "marlin" if precision == "bf16" else "auto"
+                engine_kwargs.update(
+                    moe_backend=backend,
+                    linear_backend=backend,
+                    swa_bounded_replay=False,
+                    engram_config={"cpu_offload": False},
+                    limit_mm_per_prompt={"image": 0},
+                )
+            else:
+                raise ValueError(f"Unsupported aligned policy {hf_config.model_type} with precision {precision}")
         hf_quantization_config = getattr(self.model_config.hf_config, "quantization_config", None)
         effective_quantization_config = hf_overrides.get("quantization_config") or hf_quantization_config
         from verl.workers.rollout.vllm.patch.quant_patch import set_default_vllm_quantization_backends
@@ -419,6 +445,9 @@ class vLLMHttpServer:
         from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import check_nvfp4_per_token_rollout
 
         check_nvfp4_per_token_rollout(self.config, effective_quantization_config, compilation_config, engine_kwargs)
+        if self.config.forward_alignment and not self.config.enforce_eager:
+            # Capture the bound decode kernels. Keep variable-length prefill outside the graph.
+            compilation_config.update(mode=0, cudagraph_mode="FULL_DECODE_ONLY")
         compilation_config.setdefault("cudagraph_mode", "FULL_AND_PIECEWISE")
 
         # FULL cuda graph is not yet supported with DCP, downgrade to PIECEWISE
@@ -609,6 +638,10 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+        if self.config.forward_alignment and self.config.enable_prefix_caching:
+            from verl.workers.rollout.vllm.utils.aligned_scheduler import configure_aligned_scheduler
+
+            configure_aligned_scheduler(vllm_config, self.model_config.hf_config.model_type)
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group
@@ -624,13 +657,21 @@ class vLLMHttpServer:
 
         # Don't keep the dummy data in memory
         await engine_client.reset_mm_cache()
+        vocab_size = len(self.model_config.tokenizer)
+        banned = get_vision_placeholder_token_ids(self.model_config.processor)
+        if self.config.forward_alignment:
+            # Exclude illegal samples in the sampler's processed copy. The actor independently
+            # scores the original head, including the full model vocabulary in its normalizer.
+            padding = range(vocab_size, vllm_config.model_config.get_vocab_size())
+            self._sampling_mask = dict.fromkeys((*padding, *banned), float("-inf"))
         # A sampled <|image_pad|>/<|video_pad|> has no image behind it, and every consumer of the
         # sequence assumes it does. Mask them out with the OOV tail, so the policy cannot pick one.
         await engine_client.collective_rpc(
             method="monkey_patch_model",
             kwargs={
-                "vocab_size": len(self.model_config.tokenizer),
-                "banned_token_ids": get_vision_placeholder_token_ids(self.model_config.processor),
+                "vocab_size": vocab_size,
+                "banned_token_ids": banned,
+                "alignment_model": self.model_config.hf_config.model_type if self.config.forward_alignment else None,
             },
         )
 
@@ -778,6 +819,8 @@ class vLLMHttpServer:
             sampling_params.setdefault("detokenize", False)
 
         self._preprocess_sampling_params(sampling_params)
+        if self.config.forward_alignment and self._sampling_mask:
+            sampling_params["logit_bias"] = {**(sampling_params.get("logit_bias") or {}), **self._sampling_mask}
         # verl only uses the finished output, so it can skip intermediate updates.
         # With n > 1, FINAL_ONLY orders completions by sample index, which can
         # change which completion verl reads from final_res.outputs[0].
@@ -826,7 +869,8 @@ class vLLMHttpServer:
         if rejected is not None:
             return rejected
 
-        cache_salt = prefix_cache_salt(self.config, self.global_steps)
+        request_version = self.global_steps
+        cache_salt = prefix_cache_salt(self.config, request_version)
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
 
@@ -844,7 +888,7 @@ class vLLMHttpServer:
             )
             assert final_res is not None
 
-        extra_fields = {"global_steps": self.global_steps}
+        extra_fields = {"global_steps": request_version}
         # Handle abort case: when the request is aborted by pause_generation(abort),
         # outputs may be empty. Return empty results with stop_reason="aborted"
         # instead of crashing with "IndexError: list index out of range".
@@ -896,6 +940,13 @@ class vLLMHttpServer:
                 self._topk_coverage_warnings = warned
         elif sampling_params.logprobs is not None:
             log_probs = extract_sampled_logprobs(final_res.outputs[0].logprobs)
+
+        if self.config.forward_alignment and log_probs is not None:
+            if request_version != self._published:
+                raise RuntimeError("Policy changed during generation")
+            if len(log_probs) != len(token_ids) or not all(map(math.isfinite, log_probs)):
+                self._policy_ready = False
+                raise RuntimeError("Invalid raw logprob output, republish the complete policy")
 
         routed_experts = None
         if self.config.enable_rollout_routing_replay:
@@ -1056,6 +1107,17 @@ class vLLMHttpServer:
         if self.node_rank != 0:
             return
 
+        pending = getattr(self, "_publishing", None)
+        try:
+            await self._wake_up(tags)
+            if pending is not None and tags and "kv_cache" in tags:
+                await self.commit_publication(pending)
+        except BaseException:
+            if pending is not None:
+                await self.fail_publication(pending)
+            raise
+
+    async def _wake_up(self, tags):
         if self.rollout_mode == RolloutMode.HYBRID:
             # engine.wake_up() broadcasts via the DP coordinator to ALL EngineCore
             # processes across all DP shards (unlike collective_rpc which only reaches
@@ -1104,7 +1166,11 @@ class vLLMHttpServer:
         # weights; with no connector it is a no-op success. Under "salt" those entries
         # are unreachable through their old salt, so the store, which other replicas may
         # still be reading and writing, is left intact.
-        await self.engine.reset_prefix_cache(reset_connector=self.config.external_kv_cache_invalidation == "reset")
+        cleared = await self.engine.reset_prefix_cache(
+            reset_connector=self.config.external_kv_cache_invalidation == "reset"
+        )
+        if getattr(self.config, "forward_alignment", False) and not cleared:
+            raise RuntimeError("Failed to invalidate the previous policy's prefix cache")
 
     @RLInsightLogger.trace_state_decorator(
         "clear_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -1247,6 +1313,37 @@ class vLLMHttpServer:
                 self.replica_world_size,
                 self.profiler_keep_global_ranks,
             )
+
+    async def begin_publication(self, version: int):
+        """Fence serving until a complete policy has arrived and old caches have been cleared."""
+        if not isinstance(version, int) or version < 0:
+            raise ValueError("Policy version must be a nonnegative integer")
+        if self._publishing is not None or self._admitting:
+            raise RuntimeError("Another publication or request admission is in progress")
+        if self._published is not None and version < self._published:
+            raise ValueError("Cannot roll back a published policy")
+        self._publishing = version
+        self._policy_ready = False
+        try:
+            await self.wait_for_requests_to_drain()
+        except BaseException:
+            await self.fail_publication(version)
+            raise
+
+    async def fail_publication(self, version: int):
+        if self._publishing == version:
+            self._publishing = None
+
+    async def commit_publication(self, version: int):
+        if self._publishing != version:
+            raise ValueError("Policy publication version mismatch")
+        receipts = await self.engine.collective_rpc("activate_policy", kwargs={"version": version})
+        if len(receipts) != 1 or receipts[0]["version"] != version:
+            raise RuntimeError("Missing graph activation acknowledgement")
+        logger.info("Activated aligned policy: %s", receipts[0])
+        self._published = self.global_steps = version
+        self._publishing = None
+        self._policy_ready = True
 
     async def set_global_steps(self, global_steps: int):
         """Set the global steps of the model weights."""
@@ -1408,6 +1505,8 @@ class vLLMHttpServer:
             await self._resume_event.wait()
         # No await between the final gate check and the bump: on the actor's single event loop
         # that keeps "gate closed and _admitting == 0" from being observed mid-admission.
+        if self.config.forward_alignment and not self._policy_ready:
+            raise RuntimeError("Policy unavailable until a full weight publication completes")
         self._admitting += 1
         return None
 

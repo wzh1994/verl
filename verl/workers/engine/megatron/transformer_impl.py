@@ -15,6 +15,7 @@
 import inspect
 import logging
 import os
+from contextlib import nullcontext
 from functools import partial
 from typing import Any, Callable, ContextManager, Iterator
 
@@ -191,6 +192,7 @@ class MegatronEngine(BaseEngine):
         super().__init__()
 
         self.model_config = model_config
+        self._alignment = None
         self.engine_config = engine_config
         self.optimizer_config = optimizer_config
         self.checkpoint_config = checkpoint_config
@@ -452,6 +454,16 @@ class MegatronEngine(BaseEngine):
         else:
             self.backend.load(module)
 
+        if self.engine_config.forward_alignment.get("enabled"):
+            from verl.utils.megatron.forward_alignment.bindings import bind_model
+
+            self._alignment = bind_model(
+                unwrap_model(module[0]),
+                self.backend,
+                self.model_config.hf_config,
+                self.engine_config.forward_alignment.get("precision", "bf16"),
+            )
+
         if torch.distributed.get_rank() == 0:
             print_model_size(module[0])
 
@@ -669,11 +681,10 @@ class MegatronEngine(BaseEngine):
             get_torch_device().empty_cache()
         update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
 
-        if update_successful:
-            # allgather already execute in optimizer.step in new megatron
-            pass
-        else:
+        if not update_successful:
             raise NotImplementedError("Megatron optimizer step failed. This should not happen")
+        if self._alignment is not None:
+            self._alignment.version += 1
 
         return grad_norm
 
@@ -802,6 +813,8 @@ class MegatronEngine(BaseEngine):
         self.checkpoint_mananager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
+        if self._alignment is not None:
+            self._alignment.version += 1
         if self._is_offload_param:
             offload_megatron_model_to_cpu(self.module)
         if self._is_offload_optimizer:
@@ -960,15 +973,17 @@ class MegatronEngine(BaseEngine):
 
         # TODO: we may use the new schedule instead
         # for flash-attn: (seq_len, batch_size, hidden_size) = (mbs*seq_len, 1, hidden_size)
-        losses_reduced = forward_backward_func(
-            forward_step_func=forward_step,
-            data_iterator=batch_generator,
-            model=self.module,
-            num_microbatches=n_micro_batch,
-            seq_length=1,  # the communication shape is obtained via p2p comm
-            micro_batch_size=1,  # the communication shape is obtained via p2p comm
-            forward_only=forward_only,
-        )
+        # Keep the current micro-batch visible through activation recomputation on the single rank.
+        with self._alignment.request(None) if self._alignment is not None else nullcontext():
+            losses_reduced = forward_backward_func(
+                forward_step_func=forward_step,
+                data_iterator=batch_generator,
+                model=self.module,
+                num_microbatches=n_micro_batch,
+                seq_length=1,  # the communication shape is obtained via p2p comm
+                micro_batch_size=1,  # the communication shape is obtained via p2p comm
+                forward_only=forward_only,
+            )
 
         if self.model_config.mtp.enable and mpu.is_pipeline_last_stage(ignore_virtual=True):
             # All CP ranks must participate in the all_reduce inside get_megatron_mtp_loss,
@@ -1057,6 +1072,9 @@ class MegatronEngine(BaseEngine):
             non_merge_lora_sync=non_merge_lora_sync,
             adapter_kwargs=export_kwargs,
         )
+        capture = getattr(self._alignment, "capture_weights", None)
+        if capture is not None:
+            per_tensor_param = capture(per_tensor_param)
 
         if self._qat_enabled:
             per_tensor_param = ((name, tensor) for name, tensor in per_tensor_param if "_quantizer." not in name)
@@ -1270,9 +1288,14 @@ class MegatronEngineWithLMHead(MegatronEngine):
             )
         if not distillation_only:
             # the cross entropy shifts fp32 logits in place; the score centering hook re-reads them in backward
-            ret["log_probs"] = vocab_parallel_log_probs_from_logits(
-                logits_bak.clone() if score_centering else logits_bak, label
-            )
+            if self._alignment is not None:
+                from verl.utils.megatron.forward_alignment.scores import aligned_log_probs
+
+                ret["log_probs"] = aligned_log_probs(logits_bak, label, vocab_parallel_log_probs_from_logits)
+            else:
+                ret["log_probs"] = vocab_parallel_log_probs_from_logits(
+                    logits_bak.clone() if score_centering else logits_bak, label
+                )
 
         return ret
 
@@ -1470,6 +1493,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 pad_to_length_bucket=pad_to_length_bucket,
                 cp_layout=cp_layout,
                 position_ids=batch.get("position_ids", None),
+                alignment=self._alignment,
             )
 
         # Router replay: record routing decisions for R2 mode
