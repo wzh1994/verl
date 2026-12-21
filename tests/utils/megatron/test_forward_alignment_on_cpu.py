@@ -29,6 +29,12 @@ from verl.utils.megatron.forward_alignment.replay import replay
 from verl.utils.megatron.forward_alignment.scores import Scores, compare_scores
 
 
+def test_alignment_rejects_missing_route_replay_at_binding(monkeypatch):
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace(set_forward_context=nullcontext))
+    with pytest.raises(RuntimeError, match="replay_topk_idx"):
+        _moe_forward(torch.nn.Identity(), None, None, Bindings(), needs_ids=False)
+
+
 @pytest.mark.parametrize("precision", ["bf16", "fp8"])
 def test_qwen_replays_only_current_expert_ids(monkeypatch, precision):
     counts = []

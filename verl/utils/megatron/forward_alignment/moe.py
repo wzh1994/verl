@@ -14,6 +14,8 @@
 
 """Replay the native mixture of experts with the inference kernel's discrete routes."""
 
+import inspect
+
 import torch
 from torch import nn
 
@@ -36,6 +38,12 @@ def _moe_forward(layer, get_experts, phases, bindings, *, needs_ids):
     from vllm.forward_context import set_forward_context
 
     native = layer.forward
+    try:
+        inspect.signature(native).bind_partial(replay_topk_idx=None)
+    except TypeError as exc:
+        raise RuntimeError(
+            "forward_alignment requires MoELayer.forward to accept replay_topk_idx. Use Megatron Core 0.22.0."
+        ) from exc
     parameters = tuple(p for p in layer.parameters() if p.requires_grad)
 
     def forward(hidden_states, *args, **kwargs):
