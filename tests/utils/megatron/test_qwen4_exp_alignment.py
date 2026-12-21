@@ -218,6 +218,33 @@ def test_qwen_decode_linear(monkeypatch, columns, width):
     assert qwen4_exp_worker.decode_linear(layer, x[:1], reference[0]) is reference
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_qwen_worker_projection_reloads(monkeypatch):
+    vllm = pytest.importorskip("vllm", minversion="0.35.0")
+    from vllm.platforms import current_platform
+
+    from verl.utils.megatron.forward_alignment import qwen4_exp_worker, worker
+
+    if vllm.__version__.split("+")[0] != "0.35.0" or not current_platform.is_device_capability(90):
+        pytest.skip("Qwen projection dispatch requires vLLM 0.35.0 on SM90")
+    torch.manual_seed(42)
+    project = qwen4_exp_worker.worker_linear()
+    layer = SimpleNamespace(weight=torch.randn(320, 10240, dtype=torch.bfloat16, device="cuda"))
+    x = torch.randn(17, 10240, dtype=torch.bfloat16, device="cuda")
+    first = project(layer, x)
+    expected = worker._linear(layer, x)
+    for other in (project, qwen4_exp_worker.worker_linear()):
+        layer.weight = torch.randn_like(layer.weight)
+        x = torch.randn_like(x)
+        result = other(layer, x)
+        assert torch.equal(result.view(torch.uint8), worker._linear(layer, x).view(torch.uint8))
+        assert torch.equal(first.view(torch.uint8), expected.view(torch.uint8))
+    monkeypatch.setattr(qwen4_exp_worker, "decode_linear", lambda *args: expected)
+    assert project(layer, x[::2]) is expected
+    misaligned = torch.empty(x.numel() + 1, device=x.device, dtype=x.dtype)[1:].view_as(x)
+    assert project(layer, misaligned) is expected
+
+
 def test_qwen_fp8_manifest():
     from verl.utils.megatron.forward_alignment.qwen4_exp_fp8 import engine_kwargs, expected_keys
 

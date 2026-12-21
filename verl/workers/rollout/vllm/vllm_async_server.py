@@ -422,7 +422,6 @@ class vLLMHttpServer:
                     moe_backend=backend,
                     linear_backend=backend,
                     swa_bounded_replay=False,
-                    async_scheduling=False,
                     engram_config={"cpu_offload": False},
                     limit_mm_per_prompt={"image": 0},
                 )
