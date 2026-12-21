@@ -91,14 +91,13 @@ def _attention(module, block, runtime):
                 candidates = bank.candidates.new_full((tokens.size(0), 1, bank.candidates.size(-1)), -1)
             if role.uses_candidates:
                 candidates = layout.sequence(state.candidates).squeeze(1)
-            for phase, positions, context in bank.pages.contexts(runtime.phases):
+            for phase, run, metadata in bank.pages.calls(runtime.phases, attention, runtime.bindings.d_decode):
                 ids = phase.indices
                 if role.compress_ratio and not role.is_index_source:
                     bank.topk[: ids.numel()].copy_(selected.index_select(0, ids))
                 if role.uses_candidates:
                     bank.candidates[: ids.numel()].copy_(candidates.index_select(0, ids))
-                with context:
-                    output = attention(positions, tokens.index_select(0, ids), None)
+                output = run(tokens.index_select(0, ids), *metadata)
                 result.index_copy_(0, ids, output)
                 if role.is_index_source:
                     selected[:, 0].index_copy_(0, ids, bank.topk[: ids.numel()])
