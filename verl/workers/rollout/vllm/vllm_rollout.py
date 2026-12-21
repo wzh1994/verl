@@ -39,7 +39,7 @@ from verl import DataProto
 from verl.utils.distributed.device import is_npu_available, is_support_ipc
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
-from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightSender
+from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightSender, ipc_job_id
 
 # sleep_mode=2 is not supported on vllm-ascend for now, will remove this restriction when this ability is ready.
 VLLM_SLEEP_LEVEL = 1 if is_npu_available else 2
@@ -133,7 +133,7 @@ class ServerAdapter(BaseRollout):
         # Ordinary replicas retain node-local IPC ranks. Job/replica identifiers
         # keep independent engines and jobs out of each other's IPC namespace.
         local_rank = self.rollout_rank if self._pd_role is not None else self.rollout_rank % local_world_size
-        job_id = ray.get_runtime_context().get_job_id()
+        job_id = ipc_job_id(ray.get_runtime_context())
         self.zmq_handle = f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{self.replica_rank}-rank-{local_rank}.sock"
 
         self.use_shm = not is_support_ipc()
@@ -247,7 +247,35 @@ class ServerAdapter(BaseRollout):
             f"vLLM ServerAdapter supports wire_format='named_tensors'; got {wire_format!r}"
         )
         start_time = time.time()
+        version = None
+        if self.config.forward_alignment:
+            if not self._ensure_server_handle() or not isinstance(global_steps, int) or global_steps < 0:
+                raise ValueError("Aligned rollout requires the single-rank server and a policy version")
+            version = global_steps
+            kwargs.update(version=version, precision=self.config.alignment_precision)
+            if self.config.alignment_precision == "fp8":
+                from verl.utils.megatron.forward_alignment.qwen4_exp_fp8 import quantize_weights
 
+                weights = quantize_weights(weights)
+            await self.server_handle.begin_publication.remote(version)
+        try:
+            await self._send_weights(weights, version, kwargs)
+            if self._has_server:
+                await self.server_handle.clear_kv_cache.remote()
+                if version is not None:
+                    if not self.config.free_cache_engine:
+                        await self.server_handle.commit_publication.remote(version)
+                elif global_steps is not None:
+                    await self.server_handle.set_global_steps.remote(global_steps)
+        except BaseException:
+            if version is not None:
+                await self.server_handle.fail_publication.remote(version)
+            raise
+
+        if self.replica_rank == 0 and self.rollout_rank == 0:
+            logger.info(f"update_weights done, time cost: {time.time() - start_time:.2f}s")
+
+    async def _send_weights(self, weights, version, kwargs):
         future = await self._execute_method(
             "update_weights_from_ipc",
             non_block=True,
@@ -259,20 +287,16 @@ class ServerAdapter(BaseRollout):
             zmq_handle=self.zmq_handle,
             bucket_size_mb=bucket_size_mb,
             use_shm=self.use_shm,
+            version=version,
         )
         await sender.async_send_weights(weights)
 
         if future is not None:
-            await future
-
-        # reset caches after updating weights
-        if self._has_server:
-            await self.server_handle.clear_kv_cache.remote()
-            if global_steps is not None:
-                await self.server_handle.set_global_steps.remote(global_steps)
-
-        if self.replica_rank == 0 and self.rollout_rank == 0:
-            logger.info(f"update_weights done, time cost: {time.time() - start_time:.2f}s")
+            receipts = await future
+            if version is not None:
+                if not receipts or len(receipts) != 1 or receipts[0]["version"] != version:
+                    raise RuntimeError(f"Missing acknowledgement for policy version {version}")
+                logger.info("Aligned policy publication: %s", receipts[0])
 
     def _get_server_name_prefix(self) -> str:
         """Return the Ray actor name prefix matching the rollout type (e.g. 'vllm_')."""

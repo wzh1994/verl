@@ -25,7 +25,11 @@ from megatron.core.optimizer.optimizer import ChainedOptimizer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
 
-from verl.workers.engine.megatron.utils.megatron_utils import load_megatron_optimizer, offload_megatron_optimizer
+from verl.workers.engine.megatron.utils.megatron_utils import (
+    _offload_optimizer_tensor,
+    load_megatron_optimizer,
+    offload_megatron_optimizer,
+)
 
 # ==== Helper functions ==== #
 
@@ -110,6 +114,38 @@ def precision_aware_optimizer_is_on_device(optimizer, device):
 # ==== Tests ==== #
 
 
+def test_deterministic_optimizer_transfers():
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    fill = torch.utils.deterministic.fill_uninitialized_memory
+    try:
+        torch.use_deterministic_algorithms(True)
+        torch.utils.deterministic.fill_uninitialized_memory = True
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            data = torch.arange(1024, device="cuda", dtype=torch.float32)
+            shard = data[32:288].view(16, 16)
+            for value in (shard, shard.t(), shard[:1].expand(16, -1), data[:0], data[0], data.bfloat16()):
+                expected = value.to("cpu", non_blocking=True)
+                actual = _offload_optimizer_tensor(value)
+                restored = actual.to(value.device, non_blocking=True)
+                stream.synchronize()
+                assert actual.is_pinned() == expected.is_pinned()
+                assert _offload_optimizer_tensor(actual) is actual
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0, check_stride=True)
+                torch.testing.assert_close(restored, value, atol=0, rtol=0)
+
+            first = _offload_optimizer_tensor(shard)
+            shard.add_(1)
+            second = _offload_optimizer_tensor(shard)
+            stream.synchronize()
+            assert first.data_ptr() != second.data_ptr()
+            assert torch.equal(first + 1, second)
+    finally:
+        torch.utils.deterministic.fill_uninitialized_memory = fill
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
+
 def test_precision_aware_optimizer_offload_and_load(tmp_path):
     # Initialize torch distributed and Megatron parallel state.
     rendezvous_file = tmp_path / "rdzv_optimizer"
@@ -171,6 +207,7 @@ def init_hdo_optimizer(model, fraction):
         weight_decay=0.0,
         use_distributed_optimizer=True,
         optimizer_cpu_offload=True,
+        use_precision_aware_optimizer=True,
         optimizer_offload_fraction=fraction,
         overlap_cpu_optimizer_d2h_h2d=True,
         bf16=True,

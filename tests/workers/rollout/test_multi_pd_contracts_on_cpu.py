@@ -15,6 +15,7 @@
 
 import asyncio
 import copy
+import hashlib
 import os
 import socket
 from dataclasses import dataclass, field, replace
@@ -26,6 +27,20 @@ from test_pd_contracts_on_cpu import PORTS, REPLICA, SERVER, _load_functions, _m
 
 ADAPTER = "verl/workers/rollout/vllm/vllm_rollout.py"
 UTILS = "verl/workers/rollout/vllm/utils/vllm_utils.py"
+TRANSFER = "verl/workers/rollout/vllm/utils/bucketed_weight_transfer.py"
+ipc_job_id = _load_functions(TRANSFER, ["ipc_job_id"], hashlib=hashlib).ipc_job_id
+
+
+def test_ipc_job_id_is_scoped_to_cluster_and_job():
+    def job(port, name):
+        return ipc_job_id(SimpleNamespace(get_job_id=lambda: name, gcs_address=f"[::1]:{port}"))
+
+    first = job(30001, "01000000")
+    assert first == job(30001, "01000000")
+    assert first != job(30002, "01000000")
+    assert first != job(30001, "02000000")
+    assert first.isalnum() and len(first) <= 32
+    assert ipc_job_id(SimpleNamespace(get_job_id=lambda: "legacy")) == "legacy"
 
 
 @pytest.mark.parametrize("reason", ["aborted", "abort"])
@@ -108,6 +123,7 @@ def test_trainer_actor_and_receiver_ipc_mapping_match_launch_for_every_rank(monk
         ADAPTER,
         ["ServerAdapter"],
         BaseRollout=_ConfigOwner,
+        ipc_job_id=ipc_job_id,
         os=os,
         ray=SimpleNamespace(get_actor=lookup, get_runtime_context=lambda: SimpleNamespace(get_job_id=lambda: "job")),
         torch=SimpleNamespace(no_grad=lambda: lambda f: f),
@@ -368,6 +384,7 @@ def _spawn_role_configs(config, mooncake_bootstrap_port=40000, role_tps=(2, 2)):
         "vLLMPDReplica",
         copy=copy,
         _dc_replace=replace,
+        ipc_job_id=ipc_job_id,
         os=os,
         ray=SimpleNamespace(
             get_runtime_context=lambda: SimpleNamespace(get_job_id=lambda: "job"),

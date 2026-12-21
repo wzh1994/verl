@@ -629,6 +629,11 @@ def apply_patch_megatron_recomputation_backward():
     import megatron.core.tensor_parallel.random as rd
     import torch
 
+    # Newer Core re-exports the activation-policy implementation, which owns
+    # a different saved-tensor and RNG lifecycle.
+    if rd.CheckpointFunction.__module__ != rd.__name__:
+        return
+
     _fork_rng = rd._fork_rng
     _set_all_rng_states = rd._set_all_rng_states
     detach_variable = rd.detach_variable

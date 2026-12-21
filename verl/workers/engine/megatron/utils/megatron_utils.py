@@ -389,9 +389,12 @@ try:
     from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel as _MegatronFSDP
     from megatron.core.distributed.fsdp.src.megatron_fsdp.megatron_fsdp import MegatronFSDP
 
-    ALL_MODULE_WRAPPER_CLASSNAMES = (DDP, Float16Module, _MegatronFSDP, MegatronFSDP)
+    # Core 0.22 exposes the adapter as a factory returning MegatronFSDP.
+    _DISTRIBUTED_WRAPPERS = tuple(cls for cls in (DDP, _MegatronFSDP, MegatronFSDP) if isinstance(cls, type))
 except ImportError:
-    ALL_MODULE_WRAPPER_CLASSNAMES = (DDP, Float16Module)
+    _DISTRIBUTED_WRAPPERS = (DDP,)
+
+ALL_MODULE_WRAPPER_CLASSNAMES = (*_DISTRIBUTED_WRAPPERS, Float16Module)
 
 
 def unwrap_model(model, module_instances=ALL_MODULE_WRAPPER_CLASSNAMES):
@@ -592,6 +595,26 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
     get_torch_device().empty_cache()
 
 
+def _offload_optimizer_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    # Leave tensor subclasses and non-dense layouts to their native transfer.
+    if not (
+        type(tensor) is torch.Tensor
+        and tensor.is_cuda
+        and tensor.layout == torch.strided
+        and not tensor.is_nested
+        and tensor.is_contiguous()
+        and torch.are_deterministic_algorithms_enabled()
+        and torch.utils.deterministic.fill_uninitialized_memory
+    ):
+        return tensor.to("cpu", non_blocking=True)
+
+    # A deterministic empty_strided fills the entire CPU destination before the
+    # copy. Allocate fresh pinned storage and overwrite every byte on this stream.
+    host = torch.empty(0, dtype=tensor.dtype, device="cpu", pin_memory=True)
+    host.set_(host.untyped_storage(), 0, tensor.size(), tensor.stride())
+    return host.copy_(tensor, non_blocking=True)
+
+
 @torch.no_grad()
 def offload_megatron_copy_params(optimizers):
     """
@@ -610,7 +633,7 @@ def offload_megatron_copy_params(optimizers):
     def offload_tensor_to_cpu(tensor):
         if tensor is None:
             return
-        tensor.data = tensor.data.to("cpu", non_blocking=True)
+        tensor.data = _offload_optimizer_tensor(tensor.data)
 
     def offload_group_to_cpu(group):
         if group is None:
@@ -701,13 +724,13 @@ def offload_megatron_optimizer(optimizers):
                 opt_state_dict_values = _opt.optimizer.state.values()
                 for v in opt_state_dict_values:
                     if "exp_avg" in v:
-                        v["exp_avg"] = v["exp_avg"].to("cpu", non_blocking=True)
+                        v["exp_avg"] = _offload_optimizer_tensor(v["exp_avg"])
                     if "exp_avg_sq" in v:
-                        v["exp_avg_sq"] = v["exp_avg_sq"].to("cpu", non_blocking=True)
+                        v["exp_avg_sq"] = _offload_optimizer_tensor(v["exp_avg_sq"])
                     # Offload additional optimizer state that is stored under
                     # "master_param" when use_precision_aware_optimizer=True.
                     if "master_param" in v:
-                        v["master_param"] = v["master_param"].to("cpu", non_blocking=True)
+                        v["master_param"] = _offload_optimizer_tensor(v["master_param"])
 
         try:
             # Free TransformerEngine's dummy weight gradients cache
@@ -1097,11 +1120,6 @@ def _get_megatron_grad_finalizer(model):
 def register_megatron_training_hooks(model: list[torch.nn.Module], optimizer):
     from megatron.core.utils import get_model_config
 
-    try:
-        from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel as megatron_FSDP
-    except ImportError:
-        megatron_FSDP = DDP
-
     finalize_fn = _get_megatron_grad_finalizer(model)
 
     # register some callbacks for megatron training, following https://github.com/NVIDIA/Megatron-LM/blob/core_v0.15.0rc7/megatron/training/training.py#L2039-L2057
@@ -1115,7 +1133,7 @@ def register_megatron_training_hooks(model: list[torch.nn.Module], optimizer):
         align_grad_reduce = True  # default to True, seldom to be false
         align_param_gather = getattr(one_model.ddp_config, "align_param_gather", False)
 
-        if isinstance(model[0], megatron_FSDP | DDP) and overlap_grad_reduce:
+        if isinstance(model[0], _DISTRIBUTED_WRAPPERS) and overlap_grad_reduce:
             assert config.no_sync_func is None, (
                 "When overlap_grad_reduce is True, config.no_sync_func must be None; "
                 "a custom no_sync_func is not supported when overlapping grad-reduce"

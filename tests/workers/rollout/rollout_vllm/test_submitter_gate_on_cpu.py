@@ -29,6 +29,7 @@ _preprocess_sampling_params before admission, _postprocess_output after release.
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -374,6 +375,42 @@ def _request_output(token_ids, rows=None, *, finish_reason="stop"):
         token_ids=token_ids, logprobs=rows, finish_reason=finish_reason, routed_experts=None, num_preempted=0
     )
     return SimpleNamespace(outputs=[completion], num_cached_tokens=0, prompt_logprobs=None)
+
+
+def test_invalid_decode_requires_republication(monkeypatch):
+    async def main():
+        result = _request_output([5, 9], finish_reason="length")
+        result.outputs[0].logprobs = SimpleNamespace(logprobs=[-0.1, float("nan")], start_indices=[0, 1])
+        server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [result])
+        server.config = RolloutConfig(
+            name="vllm",
+            max_model_len=64,
+            prompt_length=32,
+            response_length=16,
+            forward_alignment=True,
+            tensor_model_parallel_size=1,
+            logprobs_mode="raw_logprobs",
+            calculate_log_probs=True,
+        )
+        server._sampling_mask = {}
+        server._publishing = None
+        server._published = server.global_steps
+        server._policy_ready = True
+        with pytest.raises(RuntimeError, match="Invalid raw logprob"):
+            await server.generate([1, 2], {"temperature": 1.0, "max_tokens": 2, "logprobs": True}, "r")
+        with pytest.raises(RuntimeError, match="unavailable"):
+            await server._park_until_admitted("blocked")
+        server.engine.wait_for_requests_to_drain = AsyncMock(side_effect=[TimeoutError(), None])
+        with pytest.raises(TimeoutError):
+            await server.begin_publication(7)
+        await server.begin_publication(7)
+        with pytest.raises(RuntimeError, match="unavailable"):
+            await server._park_until_admitted("pending")
+        server.engine.collective_rpc = AsyncMock(return_value=[{"version": 7}])
+        await server.commit_publication(7)
+        assert await server._park_until_admitted("ready") is None
+
+    asyncio.run(main())
 
 
 @pytest.mark.parametrize(("finish_reason", "stop_reason"), [("stop", "completed"), ("length", "length")])
