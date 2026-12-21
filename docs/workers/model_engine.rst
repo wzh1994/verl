@@ -5,7 +5,7 @@ Model Engine
 
 Author: `Chi Zhang <https://github.com/vermouth1992>`_
 
-Last updated: 09/25/2025.
+Last updated: 12/21/2026.
 
 Current Support Matrix
 ----------------------
@@ -94,6 +94,47 @@ load_checkpoint that save/load intermediate sharded checkpoint including
 model, optimizer and lr scheduler states. Each engine has to implement a
 checkpoint merge script, that merges the intermediate sharded checkpoint
 back to huggingface format.
+
+Megatron bridge selection
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The Megatron engine defaults to NVIDIA Megatron-Bridge
+(``bridge_backend=nvidia``). For a single-rank BF16 text policy, you can
+use ModelScope ``mcore-bridge`` for model construction and full HF weight I/O.
+The reference policy inherits the actor's bridge selection.
+
+Start with an isolated CUDA environment containing compatible PyTorch,
+Transformer Engine and attention kernels. From the verl checkout, install
+the ModelScope checkout alongside Core and verify the resolved packages.
+For example, with ``mcore-bridge`` revision ``90afe3c``:
+
+.. code-block:: bash
+
+   uv pip install . 'megatron-core==0.19.2' /path/to/mcore-bridge
+   uv pip check
+
+Core 0.19.2 supports this path without the NVIDIA bridge package. Core
+0.22.0 requires a ModelScope revision that declares support for it and
+implements its model APIs. Core 0.22.0 bundles ``megatron.bridge``, so
+installing standalone ``megatron-bridge`` in that environment would give
+two packages ownership of the same Python modules.
+
+Apply these overrides to a single-GPU PPO configuration with a supported
+language model such as Qwen3-0.6B:
+
+.. code-block:: text
+
+   model_engine=megatron
+   actor_rollout_ref.model.use_fused_kernels=false
+   actor_rollout_ref.actor.megatron.bridge_backend=mcore
+   actor_rollout_ref.actor.megatron.sequence_parallel=false
+   actor_rollout_ref.actor.optim.use_checkpoint_opt_param_scheduler=true
+
+Use full-model DDP with all parallel sizes set to one. LoRA, MTP, routing
+replay, QAT and Megatron FSDP require the NVIDIA path. To save distributed
+model shards and a separate HF export, set
+``actor_rollout_ref.actor.megatron.use_dist_checkpointing=true`` and
+include both ``model`` and ``hf_model`` in the checkpoint save contents.
 
 API
 ---
