@@ -15,25 +15,90 @@
 
 from functools import partial, wraps
 
+import torch
+
+from verl.utils.distributed.device import get_torch_device
+
 from .bindings import Bindings
 from .qwen4_exp import _gdn_norm, _prefill_rows, _StableSelection
 from .worker import decode_linear as _decode_linear
 
-# Use narrower tiles for the HC down projection, including its padded
-# down + injection variant. Both share the prefill reduction over K.
+# Per-shape tuning for short SM90 projections keeps an ordered K reduction.
 _DECODE_SHAPES = {
-    (320, 10240): 16,
-    (336, 10240): 16,
+    (320, 10240): (16, 512, 2),
+    (336, 10240): (16, 512, 2),
     (1280, 2560): 128,
     (2560, 640): 128,
-    (2560, 6144): 128,
+    (2560, 6144): (64, 256, 2),
     (10240, 320): 128,
     (12800, 2560): 128,
     (13952, 2560): 128,
     (16384, 2560): 128,
-    (248320, 2560): 128,
+    (248320, 2560): (128, 128, 4),
 }
 decode_linear = partial(_decode_linear, shapes=_DECODE_SHAPES)
+
+
+def worker_linear():
+    """Keep compiled launchers local to this worker's bindings, never retaining tensor storage."""
+    from vllm.model_executor.determinism.batch_invariant import matmul_kernel_persistent, num_compute_units
+
+    device = get_torch_device()
+    launches = {}
+
+    def project(layer, x, bias=None):
+        weight = layer.weight
+        if (
+            bias is not None
+            or x.ndim != 2
+            or not 1 <= len(x) <= 4608
+            or weight.shape not in _DECODE_SHAPES
+            or (len(x) <= 4 and weight.shape != (248320, 2560))
+            or x.dtype != torch.bfloat16
+            or weight.dtype != x.dtype
+            or not x.is_cuda
+            or x.device != weight.device
+            or x.device.index != device.current_device()
+            or x.size(1) != weight.size(1)
+            or not x.is_contiguous()
+            or not weight.is_contiguous()
+            or x.data_ptr() % 16
+            or weight.data_ptr() % 16
+        ):
+            return decode_linear(layer, x, bias)
+
+        rows, width = x.shape
+        columns = weight.size(0)
+        key = x.device, rows, columns, width
+        output = x.new_empty((rows, columns))
+        cached = launches.get(key)
+        if cached is not None:
+            launch, args = cached
+            launch(x, weight, output, None, *args)
+            return output
+
+        # vLLM 0.35 SM90 BF16 prefill tiles, or the output head's ordered decode tile.
+        if rows <= 4:
+            tile_n, tile_k, warps = _DECODE_SHAPES[weight.shape]
+            tile_m = 16
+            sms = (columns + tile_n - 1) // tile_n
+        else:
+            tile_m, tile_n, tile_k, warps = 128, 128, 64, 8
+            sms = num_compute_units(x.device.index)
+        tiles = ((rows + tile_m - 1) // tile_m) * ((columns + tile_n - 1) // tile_n)
+        blocks = min(sms, tiles)
+        # The kernel sees the transposed weight through strides. Every supported
+        # shape fits 32-bit offsets, including the vocabulary projection.
+        strides = (width, 1, 1, width, columns, 1, 1)
+        tile = (tile_m, tile_n, tile_k, 8, sms)
+        args = (rows, columns, width, *strides, *tile, False, False, False, False)
+        kernel = matmul_kernel_persistent[(blocks,)](x, weight, output, None, *args, num_warps=warps, num_stages=3)
+        if len(launches) >= 256:
+            launches.clear()
+        launches[key] = kernel[(blocks, 1, 1)], args
+        return output
+
+    return project
 
 
 def _stable_indexer(forward):

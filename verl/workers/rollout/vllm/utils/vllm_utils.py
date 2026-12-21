@@ -318,7 +318,7 @@ class vLLMColocateWorkerExtension:
         if alignment_model is not None:
             from verl.utils.megatron.forward_alignment.worker import setup_worker
 
-            self._alignment = setup_worker(self.model_runner.get_model(), alignment_model)
+            self._alignment = setup_worker(self.model_runner.get_model(), alignment_model, runner=self.model_runner)
             self._graph_storage = None
             self._published_version = -1
         if self._nvfp4_per_token_config is not None:
@@ -442,7 +442,9 @@ class vLLMColocateWorkerExtension:
             with set_current_vllm_config(self.model_runner.vllm_config):
                 with self._weight_reload_context():
                     self._update_weights(publication.weights, peft_config=None, base_sync_done=False)
-                self._alignment = setup_worker(self.model_runner.get_model(), config.hf_config.model_type)
+                self._alignment = setup_worker(
+                    self.model_runner.get_model(), config.hf_config.model_type, runner=self.model_runner
+                )
             if self._is_engram_model:
                 self._engram_weights_loaded = True
             self._graph_storage = previous

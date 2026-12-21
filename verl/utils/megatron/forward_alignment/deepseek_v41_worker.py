@@ -14,8 +14,11 @@
 """Bind DeepSeek V4.1 worker kernels and restore crop-specific Engram identities."""
 
 import json
+from itertools import pairwise
 
 import torch
+
+from verl.utils.distributed.device import get_torch_device
 
 from .bindings import Bindings
 
@@ -33,26 +36,265 @@ def _project(project, x):
     return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
 
 
-def _marlin_projection(original):
+def _attention_layout(x):
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+
+    if is_forward_context_available():
+        for metadata in (get_forward_context().attn_metadata or {}).values():
+            if isinstance(metadata, DeepseekSparseSWAMetadata):
+                if metadata.num_decode_tokens + metadata.num_prefill_tokens == len(x):
+                    return metadata
+                break
+    return None
+
+
+def _marlin_projection(original, *, capture=False):
+    def project(layer, x, bias=None):
+        if ".ffn.shared_experts." in layer.prefix:
+            # The enclosing MoE already dispatches one document tile at a time.
+            return original(layer, x, bias)
+        if ".engram." in layer.prefix:
+            # Teacher forcing passes one prompt at a time, with decode
+            # requests grouped together. Mirror it for physical mixed steps.
+            layout = _attention_layout(x)
+            boundaries = []
+            if layout is not None and layout.num_prefills:
+                stop = layout.num_decodes + layout.num_prefills
+                boundaries = layout.query_start_loc_cpu[max(1, layout.num_decodes) : stop].tolist()
+            chunks = []
+            offset = 0
+            for stop in (*boundaries, len(x)):
+                values = x[offset:stop]
+                tail = len(values) % 128
+                if 0 < tail <= 4:
+                    if len(values) > tail:
+                        chunks.append(_project(lambda rows: original(layer, rows, bias), values[:-tail]))
+                    chunks.append(original(layer, values[-tail:], bias))
+                else:
+                    chunks.append(_project(lambda rows: original(layer, rows, bias), values))
+                offset = stop
+            return chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+        layout = _attention_layout(x) if ".attn." in layer.prefix else None
+        if layout is None:
+            return _project(lambda rows: original(layer, rows, bias), x)
+
+        # Cache hits always skip complete 128-token tiles. Keep each prompt's
+        # final tile on the same schedule even when another request is decoding.
+        decode = layout.num_decode_tokens
+        if decode == len(x):
+            return original(layer, x, bias)
+        parts = [original(layer, x[:decode], bias)] if decode else []
+        end = layout.num_decodes + layout.num_prefills
+        offsets = layout.query_start_loc_cpu[layout.num_decodes : end + 1].tolist()
+        for begin, stop in pairwise(offsets):
+            for tile in x[begin:stop].split(128):
+                rows = len(tile)
+                if rows % 64:
+                    tile = torch.nn.functional.pad(tile, (0, 0, 0, -rows % 64))
+                parts.append(original(layer, tile, bias)[:rows])
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+    if not capture:
+        return project
+    cache = _PrefillGraphs()
+
     def apply(layer, x, bias=None):
-        return _project(lambda rows: original(layer, rows, bias), x)
+        if bias is not None or ".ffn." in layer.prefix:
+            return project(layer, x, bias)
+        return cache.run(lambda values: project(layer, values), x)
 
     return apply
 
 
+def _short_tiles(x, shared):
+    if not shared:
+        layout = _attention_layout(x)
+        if layout is not None and layout.num_decode_tokens:
+            yield 0, layout.num_decode_tokens
+        return
+
+    from .worker import _prefill_boundaries
+
+    # Worker and actor may see a prompt suffix alone after a prefix hit.
+    # Match its short projection even when it follows full prompt tiles.
+    start = 0
+    for stop in (*_prefill_boundaries(), len(x)):
+        tail = (stop - start) % 128
+        if 0 < tail <= 4:
+            yield stop - tail, stop
+        start = stop
+
+
+def _humming_projection(kernel, options, shared):
+    from vllm.model_executor.layers.quantization.utils.humming.linear import get_live_param
+    from vllm.platforms import current_platform
+    from vllm.utils.humming import get_heuristics_config, humming_forward
+
+    original = kernel.apply_weights
+    config = kernel.layer_config
+    # Fix the CTA shape for every decode row. Warp-local K splits then
+    # reduce in a fixed order without a stream-K race across CTAs.
+    decode_options = dict(options, use_batch_invariant=False)
+    tuning = dict(get_heuristics_config(layer_config=config, shape_m=4, **decode_options), use_stream_k=False)
+    if (
+        current_platform.is_device_capability(90)
+        and config.shape_n <= 8192
+        and not (config.shape_n % 64 or config.shape_k % 128)
+    ):
+        # Supply more CTAs for narrow MXFP8 projections while keeping all
+        # partial sums for a given output in the same block.
+        tuning.update(
+            block_shape=(8, 64, 128),
+            warp_shape=(8, 32, 32),
+            mma_type="mma",
+            num_ctas_per_sm=1,
+            num_stages=4,
+            use_warp_spec=False,
+            use_tma=False,
+        )
+
+    def project(layer, x, bias):
+        mode = config.input_quant_mode
+        return humming_forward(
+            config,
+            inputs=x,
+            weight=layer.weight,
+            weight_scale=get_live_param(layer, "weight_scale"),
+            zero_point=get_live_param(layer, "zero_point"),
+            bias=get_live_param(layer, "zero_bias" if bias is None else "bias"),
+            weight_scale_2=get_live_param(layer, "weight_scale_2"),
+            input_scale=get_live_param(layer, "input_scale") if mode.should_quantize else None,
+            input_scale_2=get_live_param(layer, "input_scale_2") if mode.has_secondary_scale else None,
+            hadamard_block_size=layer.weight_schema.hadamard_block_size,
+            locks=kernel.locks,
+            compute_config=decode_options,
+            tuning_config=tuning,
+        )
+
+    def apply(layer, x, bias=None):
+        parts = []
+        offset = 0
+        for begin, end in _short_tiles(x, shared):
+            if begin > offset:
+                parts.append(original(layer, x[offset:begin], bias))
+            parts.append(project(layer, x[begin:end], bias))
+            offset = end
+        if not parts:
+            return original(layer, x, bias)
+        if offset < len(x):
+            parts.append(original(layer, x[offset:], bias))
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+    return apply
+
+
+def _capture_prefill(original, *inputs):
+    """Capture a complete projection or FFN locally to this worker binding."""
+    # Warm this shape on vLLM's stream, which owns the Marlin locks.
+    first = original(*inputs)
+    buffers = tuple(torch.empty_like(value) for value in inputs)
+    graph = get_torch_device().CUDAGraph()
+    graph.capture_begin(capture_error_mode="thread_local")
+    try:
+        result = original(*buffers)
+    finally:
+        graph.capture_end()
+
+    def run(*inputs):
+        for buffer, value in zip(buffers, inputs, strict=True):
+            buffer.copy_(value)
+        graph.replay()
+        return result.clone()
+
+    return first, run
+
+
+class _PrefillGraphs:
+    """Bounded worker-only cache. Rebuild after each decoder recapture."""
+
+    def __init__(self):
+        self.graphs = {}
+        self.stale = False
+
+    def run(self, original, x, *args):
+        device = get_torch_device()
+        if device.is_current_stream_capturing():
+            # CUDA forbids destroying a graph inside an enclosing capture.
+            self.stale = True
+            return original(x, *args)
+        if self.stale:
+            self.graphs.clear()
+            self.stale = False
+        layout = _attention_layout(x) if 4 < len(x) <= 2048 else None
+        if layout is None or not layout.num_prefills:
+            return original(x, *args)
+        stop = layout.num_decodes + layout.num_prefills + 1
+        lengths = tuple(layout.query_start_loc_cpu[:stop].tolist())
+        inputs = (x, *args)
+        key = (
+            device.current_stream().__cuda_stream__()[1],
+            tuple((value.shape, value.dtype) for value in inputs),
+            layout.num_decodes,
+            lengths,
+        )
+        if key not in self.graphs:
+            if len(self.graphs) == 3:
+                del self.graphs[next(iter(self.graphs))]
+            result, self.graphs[key] = _capture_prefill(original, *inputs)
+            return result
+        return self.graphs[key](*inputs)
+
+
 def _marlin_moe(original):
-    def forward(hidden_states, input_ids=None):
-        # Marlin's reduction schedule depends on the set of occupied experts.
-        # Separate the live decode rows so another request cannot change it.
-        if not 1 < len(hidden_states) <= 4:
-            return original(hidden_states, input_ids)
-        rows = []
-        for i in range(len(hidden_states)):
-            ids = input_ids[i : i + 1] if input_ids is not None else None
-            rows.append(original(hidden_states[i : i + 1], ids))
-        return torch.cat(rows)
+    cache = _PrefillGraphs()
+
+    def forward(hidden_states, input_ids=None, mega_gate_metadata=None):
+        if input_ids is None or mega_gate_metadata is not None:
+            return original(hidden_states, input_ids, mega_gate_metadata)
+        return cache.run(original, hidden_states, input_ids)
 
     return forward
+
+
+def _decode_sparse(layer, q, kv_cache, swa_metadata, attn_metadata, swa_only, output):
+    """Keep vLLM's sparse MLA decode reduction independent of the CUDA graph bucket."""
+    from vllm.models.deepseek_v41.common.ops import compute_global_topk_indices_and_lens
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.sparse_mla import KEYS, sparse_mla
+
+    rows = swa_metadata.num_decode_tokens
+    window = swa_metadata.decode_swa_indices.view(rows, -1)
+    width = window.size(1)
+    selected = lengths = None
+    if not swa_only:
+        selected, lengths = compute_global_topk_indices_and_lens(
+            layer.topk_indices_buffer[:rows],
+            swa_metadata.token_to_req_indices,
+            attn_metadata.block_table[: swa_metadata.num_decodes],
+            attn_metadata.block_size // layer.compress_ratio,
+            swa_metadata.is_valid_token[:rows],
+        )
+        width += selected.size(1)
+
+    # vLLM fills a wave of CTAs across the batch. Adding a padding row can
+    # combine adjacent key chunks and change the softmax merge for every row.
+    heads = layer.n_local_heads
+    sparse_mla(
+        q[:, :heads],
+        layer.swa_cache_layer.kv_cache,
+        window,
+        swa_metadata.decode_swa_lens,
+        kv_cache,
+        selected,
+        lengths,
+        layer.attn_sink[:heads],
+        layer.scale,
+        None,
+        None,
+        output[:, :heads],
+        splits=(width + KEYS - 1) // KEYS,
+        v4_records=True,
+    )
 
 
 def bind_projections(model, bindings):
@@ -65,25 +307,43 @@ def bind_projections(model, bindings):
     from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
     from vllm.models.deepseek_v4.compressor import DeepseekV4CompressorKVScoreLinear
     from vllm.models.deepseek_v41.nvidia.model import DeepseekV4MoE
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.attention import DeepseekV41HopperAttention
     from vllm.utils.humming import get_heuristics_config
 
     dense = routed = 0
     for layer in model.modules():
+        if isinstance(layer, DeepseekV41HopperAttention):
+            bindings.replace(layer, "_forward_decode", partial(_decode_sparse, layer))
         if isinstance(layer, DeepseekV4CompressorKVScoreLinear):
             # The FP32 accumulator bypasses the generic unquantized method.
             bindings.replace(layer, "forward", partial(_project, layer.forward))
         if isinstance(layer, DeepseekV4MoE):
             quant = layer.experts.routed_experts.quant_method
-            if isinstance(quant.moe_kernel.fused_experts, MarlinExperts):
-                bindings.replace(layer, "_forward_fused_moe", _marlin_moe(layer._forward_fused_moe))
+            experts = quant.moe_kernel.fused_experts
+            if isinstance(experts, MarlinExperts):
+                from .deepseek_v41_marlin import grouped_experts
+
+                bindings.replace(experts, "apply", grouped_experts(experts.apply))
+                if hasattr(model, "engram_hash"):
+                    bindings.replace(layer, "forward", _marlin_moe(layer.forward))
         method = getattr(layer, "quant_method", None)
+        if method is not None and isinstance(
+            model.layers[0].ffn.experts.routed_experts.quant_method.moe_kernel.fused_experts, MarlinExperts
+        ):
+            from .deepseek_v41_marlin import bind_small_linear
+
+            bind_small_linear(layer, method, bindings)
         kernel = getattr(method, "kernel", None)
         if isinstance(kernel, MarlinMxfp8LinearKernel):
-            bindings.replace(kernel, "apply_weights", _marlin_projection(kernel.apply_weights))
+            projection = _marlin_projection(kernel.apply_weights, capture=hasattr(model, "engram_hash"))
+            bindings.replace(kernel, "apply_weights", projection)
         if isinstance(kernel, HummingMxfp8LinearKernel):
             options = json.loads(kernel.compute_config)
             options["use_batch_invariant"] = True
             bindings.replace(kernel, "compute_config", json.dumps(options))
+            shared = ".ffn.shared_experts." in layer.prefix
+            if shared or ".attn." in layer.prefix:
+                bindings.replace(kernel, "apply_weights", _humming_projection(kernel, options, shared))
             dense += 1
 
         moe = getattr(method, "moe_kernel", None)
@@ -111,6 +371,12 @@ def bind_projections(model, bindings):
 class _StableSelection(torch.overrides.TorchFunctionMode):
     """Use real vLLM index scores with document-relative, stable tie breaking."""
 
+    def __init__(self, max_length, capacity=0):
+        super().__init__()
+        self.max_length = max_length
+        self.capacity = capacity
+        self.ordered_rows = 0
+
     def __torch_function__(self, func, types, args=(), kwargs=None):
         # Enter the Python body of the registered op so the override applies
         # only to the final selection. Hopper has distinct source and consumer ops.
@@ -125,19 +391,43 @@ class _StableSelection(torch.overrides.TorchFunctionMode):
             )
             with self:
                 return indexer(*args, **{**(kwargs or {}), "topk_backend": "per_row"})
+        # With all blocks included, the producer only needs physical IDs
+        # and the -inf mask. Keep their order for the compact consumer.
+        if func is torch.Tensor.topk and self.capacity and len(args) == 2 and kwargs == {"dim": -1}:
+            scores, k = args
+            if (
+                scores.ndim == 2
+                and k == scores.shape[1]
+                and 0 < k <= min(256, self.capacity)
+                and scores.is_cuda
+                and scores.dtype == torch.float32
+                and scores.is_contiguous()
+            ):
+                from .deepseek_v41_index import compact
+
+                self.ordered_rows += len(scores)
+                return compact(scores)
         if func is torch.ops._C.top_k_per_row_prefill:
             scores, start, end, output, _, _, _, k = args
         elif func is torch.ops._C.top_k_per_row_decode:
             scores, _, end, output, _, _, _, k = args
             end = end.flatten()
-            start = torch.zeros_like(end)
         elif func in (torch.ops._C.cooperative_topk, torch.ops._C.persistent_topk):
             scores, end, output, _, k, _ = args
             end = end.flatten()
-            start = torch.zeros_like(end)
         else:
             return func(*args, **(kwargs or {}))
 
+        # Decode rows always start at zero. Their scratch width can be much
+        # larger than the maximum number of live keys in any document.
+        if func is not torch.ops._C.top_k_per_row_prefill:
+            scores = scores[:, : self.max_length]
+            if scores.is_cuda:
+                from .deepseek_v41_index import decode
+
+                if decode(scores, end, output, k):
+                    return
+            start = torch.zeros_like(end)
         columns = torch.arange(scores.size(1), device=scores.device)
         visible = (columns >= start[:, None]) & (columns < end[:, None])
         valid = scores.masked_fill(~visible, -torch.inf)
@@ -161,9 +451,10 @@ def bind_indexer(attention, bindings):
         bindings.callback(attention.register_forward_pre_hook(clear_candidates).remove)
 
     def forward(*args, **kwargs):
-        with _StableSelection():
+        capacity = op.candidate_blocks.size(1) if op.candidate_write else 0
+        with _StableSelection(op.max_model_len, capacity) as selection:
             result = original(*args, **kwargs)
-        if op.candidate_write:
+        if op.candidate_write and selection.ordered_rows != args[0].size(0):
             # The consumer indexes compact slots. Put the candidate blocks
             # in increasing physical order, retaining trailing -1 padding.
             blocks = op.candidate_blocks[: args[0].size(0)]
@@ -188,6 +479,15 @@ def _bind_mhc(layers, undo):
     # SM90 selects a different mix below 49 rows. Keep the residual on
     # the same path for cold and cached prompts. Only mHC sees padding.
     def pad(module, args, output):
+        if (
+            1 <= len(output) <= 4
+            and output.is_cuda
+            and output.is_contiguous()
+            and get_torch_device().is_current_stream_capturing()
+        ):
+            from .deepseek_v41_mhc import pad_decode
+
+            return pad_decode(output)
         return pad_rows(output)
 
     def attention(module, args):
@@ -204,9 +504,10 @@ def _bind_mhc(layers, undo):
 
     undo.callback(layers[0].engram.register_forward_hook(pad).remove)
     for layer in layers:
-        # Overlap uses the unpadded position count and may wait for a
-        # stream that the padded mHC path never enters during graph capture.
-        undo.replace(layer, "mhc_stream", None)
+        # Padded residuals exceed the SM90 small-row limit. Use the
+        # matching TileLang pre-mix also for the first Engram layer so
+        # every FULL-graph wait has a producer on the coefficient stream.
+        undo.replace(layer, "ampere_mhc", False)
         undo.callback(layer.attn.register_forward_pre_hook(attention).remove)
         undo.callback(layer.attn.register_forward_hook(pad).remove)
         undo.callback(layer.ffn.register_forward_pre_hook(experts).remove)

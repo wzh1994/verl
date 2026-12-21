@@ -29,14 +29,14 @@ def _linear(layer, x, bias=None):
 
 
 def decode_linear(layer, x, bias=None, *, shapes):
-    """Use a smaller row tile on the worker without changing the reduction over K."""
+    """Use a small row tile and an unsplit, ordered reduction over K."""
     weight = layer.weight
-    tile_n = shapes.get(weight.shape)
+    config = shapes.get(weight.shape)
     if (
         bias is not None
         or x.ndim != 2
         or not 1 <= len(x) <= 4
-        or tile_n is None
+        or config is None
         or x.size(1) != weight.size(1)
         or x.dtype != torch.bfloat16
         or weight.dtype != x.dtype
@@ -54,11 +54,20 @@ def decode_linear(layer, x, bias=None, *, shapes):
     columns = weight.size(0)
     transposed = weight.t()
     output = x.new_empty((rows, columns))
-    sms = num_compute_units(x.device.index)
+    if isinstance(config, int):
+        tile_n, tile_k, warps, stages = config, 64, 4, 3
+        sms = num_compute_units(x.device.index)
+    else:
+        # Launch every column tile independently for bandwidth-limited projections.
+        tile_n, tile_k, warps = config[:3]
+        stages = config[3] if len(config) == 4 else 3
+        sms = (columns + tile_n - 1) // tile_n
     grid = (min(sms, (columns + tile_n - 1) // tile_n),)
     dims = (rows, columns, width)
     strides = (*x.stride(), *transposed.stride(), *output.stride(), 1)
-    tile = dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=tile_n, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=3, num_warps=4)
+    tile = dict(
+        BLOCK_SIZE_M=16, BLOCK_SIZE_N=tile_n, BLOCK_SIZE_K=tile_k, GROUP_SIZE_M=8, num_stages=stages, num_warps=warps
+    )
     flags = dict(NUM_SMS=sms, A_LARGE=False, B_LARGE=False, C_LARGE=False, HAS_BIAS=False)
     matmul_kernel_persistent[grid](x, transposed, output, None, *dims, *strides, **flags, **tile)
     return output
@@ -168,7 +177,7 @@ def bind_linears(model, bindings, linear=_linear, head_linear=None):
             bindings.replace(layer, "forward", _bounded_fp8_moe(layer.forward))
 
 
-def setup_worker(model, model_type):
+def setup_worker(model, model_type, *, runner=None):
     """Return the handle that owns the overrides, rolling back incomplete installations."""
     if model_type not in ("qwen4_exp", "deepseek_v41"):
         raise ValueError(f"Unsupported forward alignment model: {model_type}")
@@ -176,13 +185,21 @@ def setup_worker(model, model_type):
     try:
         adapter = import_module(f".{model_type}_worker", __package__)
         head_linear = None
-        if model_type == "deepseek_v41":
+        if model_type == "deepseek_v41" or runner is not None:
             import vllm
             from vllm.platforms import current_platform
 
             if vllm.__version__.split("+")[0] == "0.35.0" and current_platform.is_device_capability(90):
-                head_linear = partial(decode_linear, shapes={(129280, 5120): 128})
-        bind_linears(model, bindings, getattr(adapter, "decode_linear", _linear), head_linear)
+                if model_type == "deepseek_v41":
+                    head_linear = partial(decode_linear, shapes={(129280, 5120): (128, 128, 4, 4)})
+                if runner is not None:
+                    from .sampling import bind_sampler
+
+                    bind_sampler(runner, bindings)
+        linear = getattr(adapter, "decode_linear", _linear)
+        if hasattr(adapter, "worker_linear"):
+            linear = adapter.worker_linear()
+        bind_linears(model, bindings, linear, head_linear)
         specific = adapter.setup_worker(model)
         if specific is not None:
             bindings.callback(specific.close)

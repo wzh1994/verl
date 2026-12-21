@@ -256,6 +256,16 @@ class _StableSelection(torch.overrides.TorchFunctionMode):
         if func not in (torch.ops._C.persistent_topk, torch.ops._C.cooperative_topk):
             return func(*args, **(kwargs or {}))
         logits, visible, blocks, _, k, width = args
+        if (
+            k == 512
+            and width <= 1024
+            and logits.is_cuda
+            and logits.dtype == torch.float32
+            and logits.stride(1) == blocks.stride(1) == 1
+        ):
+            from .qwen4_exp_selection import select
+
+            return select(logits, visible, blocks)
         columns = torch.arange(k, device=logits.device, dtype=blocks.dtype)
         ranked = columns
         # Keep chronological order until a block must be discarded. Causal

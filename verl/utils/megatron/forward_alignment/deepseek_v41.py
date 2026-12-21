@@ -128,14 +128,15 @@ def _attention(module, block, runtime):
     runtime.bindings.replace(module, "forward", forward)
 
 
-def _phased(runtime, run, *inputs, pack_mhc=False):
+def _phased(runtime, run, *inputs, pack_mhc=False, by_document=False):
     """Gather each prefill/decode boundary and restore its packed token order."""
     outputs = []
     prefill, *decode = (phase.indices for phase in runtime.phases)
     # mHC operates independently on each row. Keep its 64-row tile and the prefill boundary.
     if pack_mhc:
         decode = torch.cat(decode).split(64)
-    for rows in (prefill, *decode):
+    groups = runtime.moe_phases() if by_document else (prefill, *decode)
+    for rows in groups:
         values = run(*(x.index_select(0, rows).squeeze(1) for x in inputs))
         if not outputs:
             outputs = [v.new_zeros(len(inputs[0]), *v.shape[1:]) for v in values]
@@ -166,7 +167,7 @@ def _engram(module, block, runtime):
             return (y.flatten(1),)
 
         def fast(x):
-            return _phased(runtime, inject, x, addresses)[0]
+            return _phased(runtime, inject, x, addresses, by_document=runtime.bindings.precision == "bf16")[0]
 
         return replay(fast, lambda x: original(x, input_ids, layout), streams, parameters=params)
 
