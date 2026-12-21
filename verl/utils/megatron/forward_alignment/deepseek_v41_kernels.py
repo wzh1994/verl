@@ -30,6 +30,8 @@ from vllm.models.deepseek_v41.nvidia.model import (
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.gpu import attn_utils
 
+from verl.utils.distributed.device import get_torch_device
+
 from .bindings import Bindings
 from .deepseek_v41_worker import bind_indexer, bind_projections
 from .moe import release_weights
@@ -70,6 +72,59 @@ def _phases(batch, device):
     # The last sampled ID is an input to the actor only. Do not insert it into
     # a smaller live decode batch and change the kernel chosen for a scored row.
     yield phase(rows, tuple(n - 1 for n in lengths), (1,) * len(rows))
+
+
+class _DecodePool:
+    """Serial graph captures on one stream, scoped to a single actor."""
+
+    def __init__(self):
+        self.stream = get_torch_device().Stream()
+        self.last_graph = None
+
+    def __call__(self, run):
+        """Keep a graph local to a single layer invocation and its private operator weights."""
+        device = get_torch_device()
+        stream = self.stream
+        rows = 0
+        graph = buffers = result = None
+
+        def dispatch(*inputs):
+            nonlocal rows, graph, buffers, result
+            n = len(inputs[0])
+            if n > 4 or device.is_current_stream_capturing():
+                return run(*inputs)
+            if rows != n:
+                if not rows:
+                    rows = n
+                return run(*inputs)
+            current = device.current_stream()
+            stream.wait_stream(current)
+            try:
+                with device.stream(stream):
+                    if graph is None:
+                        buffers = tuple(value.clone() for value in inputs)
+                        graph = device.CUDAGraph()
+                        # The previous graph keeps both the pinned and device pools alive.
+                        pool = self.last_graph.pool() if self.last_graph is not None else None
+                        graph.capture_begin(pool=pool, capture_error_mode="thread_local")
+                        try:
+                            result = run(*buffers)
+                        finally:
+                            graph.capture_end()
+                        self.last_graph = graph
+                        # A final index_copy_ on the caller can outlive the graph.
+                        for output in result if isinstance(result, tuple) else (result,):
+                            output.record_stream(current)
+                    else:
+                        for buffer, value in zip(buffers, inputs, strict=True):
+                            buffer.copy_(value)
+                    graph.replay()
+            finally:
+                current.wait_stream(stream)
+            # The caller copies both the values and routes before the next dispatch.
+            return result
+
+        return dispatch
 
 
 def _operator_weight(name):
@@ -181,15 +236,22 @@ class _Pages:
                 self.by_name[name] = table, size
             first = end
 
-    def contexts(self, phases):
-        # Reuse immutable geometry across layers of the same packed batch.
-        # The vLLM builders write scratch buffers, so run them again for each layer and phase.
+    def calls(self, phases, attention, decode):
         if phases is not self.phases:
             self.plans = tuple(self._plan(phase) for phase in phases)
             self.phases = phases
-        for phase, (positions, build, mapping) in zip(phases, self.plans, strict=True):
-            context = set_forward_context(build(), self.cfg, num_tokens=positions.numel(), slot_mapping=mapping)
-            yield phase, positions, context
+        # The actor's trailing phase supplies a per-request upper bound for every
+        # full-batch decode. Build mutable scratch again on each replay.
+        dispatch = decode(partial(self.plans[-1][0], attention))
+        topk = self.cfg.model_config.hf_config.index_topk
+        for phase, (run, *args) in zip(phases, self.plans, strict=True):
+            # Below the top-k limit vLLM bypasses the indexer only in eager mode.
+            # A capture there would select a different path with unwarmed scratch.
+            full = phase.requests == phases[-1].requests and phase.counts == phases[-1].counts
+            if full and all(phase.starts) and max(phase.starts) >= topk:
+                yield phase, dispatch, args
+            else:
+                yield phase, partial(run, attention), args
 
     def _plan(self, phase):
         starts, counts = phase.starts, phase.counts
@@ -204,25 +266,32 @@ class _Pages:
             bases = torch.repeat_interleave(rows[:, 0].long(), cu.diff().to(self.device), output_size=positions.numel())
             slots.append(bases * size + positions)
         slots = torch.stack(slots)
-        build = partial(
-            attn_utils.build_attn_metadata,
-            self.groups,
-            len(counts),
-            positions.numel(),
-            cu.to(self.device),
-            cu,
-            max(counts),
-            lens.to(self.device),
-            int(lens.max()),
-            tables,
-            slots,
-            self.cache,
-            seq_lens_cpu_upper_bound=lens,
-            positions=positions,
-            is_prefilling=lens == cu.diff(),
-        )
-        mapping = attn_utils.build_slot_mappings_by_layer(slots, self.cache)
-        return positions, build, mapping
+        cu_gpu = cu.to(self.device)
+        upper_bound = int(lens.max())
+        is_prefilling = lens == cu.diff()
+
+        def run(attention, values, positions, seq_lens, slots):
+            metadata = attn_utils.build_attn_metadata(
+                self.groups,
+                len(counts),
+                positions.numel(),
+                cu_gpu,
+                cu,
+                max(counts),
+                seq_lens,
+                upper_bound,
+                tables,
+                slots,
+                self.cache,
+                seq_lens_cpu_upper_bound=lens,
+                positions=positions,
+                is_prefilling=is_prefilling,
+            )
+            mapping = attn_utils.build_slot_mappings_by_layer(slots, self.cache)
+            with set_forward_context(metadata, self.cfg, num_tokens=positions.numel(), slot_mapping=mapping):
+                return attention(positions, values, None)
+
+        return run, positions, lens.to(self.device), slots
 
 
 class Runtime:
@@ -250,6 +319,8 @@ class Runtime:
         bindings.replace(bindings, "capture_weights", self.capture_weights)
         bindings.replace(bindings, "d_experts", lambda block: self.kernels.layers[block].ffn)
         bindings.replace(bindings, "d_phases", self.moe_phases)
+        self.decode = _DecodePool()
+        bindings.replace(bindings, "d_decode", self.decode)
 
     def _discard(self):
         if self._pending is not None:
@@ -354,6 +425,7 @@ class Runtime:
         return self._kernels
 
     def close(self):
+        self.decode.last_graph = None
         self._discard()
         self.hooks.close()
         self.cfg.compilation_config.static_forward_context.clear()

@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
 import weakref
+from contextlib import nullcontext
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -21,9 +24,43 @@ from torch.utils.checkpoint import checkpoint
 
 from verl.utils.megatron.forward_alignment import worker
 from verl.utils.megatron.forward_alignment.bindings import Batch, Bindings
-from verl.utils.megatron.forward_alignment.moe import release_weights
+from verl.utils.megatron.forward_alignment.moe import _moe_forward, release_weights
 from verl.utils.megatron.forward_alignment.replay import replay
 from verl.utils.megatron.forward_alignment.scores import Scores, compare_scores
+
+
+@pytest.mark.parametrize("precision", ["bf16", "fp8"])
+def test_qwen_replays_only_current_expert_ids(monkeypatch, precision):
+    counts = []
+
+    def context(_, config, num_tokens):
+        counts.append(num_tokens)
+        return nullcontext()
+
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace(set_forward_context=context))
+    router = SimpleNamespace(capture_fn=None)
+    router.set_capture_fn = lambda callback: setattr(router, "capture_fn", callback)
+
+    def experts(x):
+        ids = x.long()
+        if precision == "fp8":
+            ids = torch.cat((ids, torch.full_like(ids, 99)))
+        router.capture_fn(ids)
+        return x + 1
+
+    experts.experts = SimpleNamespace(router=router)
+    layer = torch.nn.Module()
+    layer.forward = lambda x, replay_topk_idx: (x * replay_topk_idx, None)
+    phases = (torch.tensor([2, 0]), torch.tensor([1]))
+    bindings = Bindings(precision=precision)
+    forward = _moe_forward(layer, lambda: experts, lambda: phases, bindings, needs_ids=False)
+    x = torch.tensor([[1.0, 2.0], [3.0, 2.0], [2.0, 1.0]], requires_grad=True)
+    y, bias = forward(x)
+    forward(x + 3)
+    y.sum().backward()
+    assert bias is None and torch.equal(y, x + 1)
+    assert torch.equal(x.grad, x)
+    assert counts == [2, 1, 2, 1] and router.capture_fn is None
 
 
 @pytest.mark.parametrize("recompute", [False, True])

@@ -50,17 +50,23 @@ def _moe_forward(layer, get_experts, phases, bindings, *, needs_ids):
             captured = []
             previous = router.capture_fn
             router.set_capture_fn(lambda ids: captured.append(ids.long().clone()))
+
+            def run(values, *inputs):
+                with set_forward_context(None, bindings.vllm_config, num_tokens=len(values)):
+                    result = experts(values, *inputs)
+                if not captured:
+                    raise RuntimeError("The inference MoE did not expose routed expert IDs")
+                ids = torch.cat(captured)
+                captured.clear()
+                return result, ids
+
             try:
+                dispatch = bindings.d_decode(run) if needs_ids else run
                 for rows in phases():
                     values = flat.index_select(0, rows)
                     inputs = (bindings.input_ids.index_select(0, rows),) if needs_ids else ()
-                    with set_forward_context(None, bindings.vllm_config, num_tokens=rows.numel()):
-                        result = experts(values, *inputs)
+                    result, ids = dispatch(values, *inputs)
                     output.index_copy_(0, rows, result)
-                    if not captured:
-                        raise RuntimeError("The inference MoE did not expose routed expert IDs")
-                    ids = torch.cat(captured)
-                    captured.clear()
                     if bindings.precision == "fp8":
                         # The inference kernel pads only the final tile. Never replay its dummy routes.
                         ids = ids[: rows.numel()]
