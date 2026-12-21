@@ -69,6 +69,7 @@ from verl.workers.rollout.utils import (
     run_uvicorn,
     warn_topk_logprob_budget,
 )
+from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import ipc_job_id
 from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
     extract_sampled_logprobs,
@@ -199,13 +200,8 @@ class vLLMHttpServer:
         if placement_group is None:
             os.environ[get_visible_devices_keyword()] = cuda_visible_devices
         os.environ["VERL_REPLICA_RANK"] = str(replica_rank)
-        # Forward the Ray job id into the vLLM worker subprocess so the
-        # colocated weight-transfer IPC socket path is unique per Ray job.
-        # Without this, two concurrent verl jobs on the same node both bind
-        # the same /tmp/rl-colocate-zmq-replica-0-rank-0.sock and one fails
-        # with EADDRINUSE; a stale socket from a crashed run trips the same
-        # error on restart.
-        os.environ["VERL_RAY_JOB_ID"] = ray.get_runtime_context().get_job_id()
+        # Forward the sender's cluster-scoped job ID to vLLM subprocesses outside Ray.
+        os.environ["VERL_RAY_JOB_ID"] = ipc_job_id(ray.get_runtime_context())
 
         self.config = self._init_config(config)
         self.model_config = self._init_model_config(model_config)

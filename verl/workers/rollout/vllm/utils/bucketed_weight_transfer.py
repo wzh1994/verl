@@ -17,6 +17,7 @@ Bucketed weight transfer via ZMQ + IPC (or shared memory fallback).
 Not recommended depending on vllm for this file.
 """
 
+import hashlib
 import logging
 import os
 from multiprocessing import shared_memory
@@ -30,6 +31,15 @@ from verl.utils.distributed.device import get_device_id, get_device_name, get_to
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+def ipc_job_id(context) -> str:
+    """Ray job IDs are unique only within one cluster. Bound the Unix socket path length."""
+    job_id = context.get_job_id()
+    address = getattr(context, "gcs_address", None)
+    if not address:
+        return job_id
+    return hashlib.sha256(f"{address}/{job_id}".encode()).hexdigest()[:32]
 
 
 class TensorMetadata(TypedDict):

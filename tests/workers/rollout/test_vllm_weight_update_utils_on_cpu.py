@@ -317,7 +317,8 @@ def test_vllm_update_weights_syncs_buffers_to_mtp_drafter(owner_attr):
 
 
 @pytest.mark.parametrize("fail_receive", [False, True])
-def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive):
+@pytest.mark.parametrize("quantized", [False, True])
+def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive, quantized):
     events = []
     _install_fake_reload(monkeypatch, events)
 
@@ -335,6 +336,23 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
     worker.model_runner = _FakeModelRunner(_ToyModel())
+    if quantized:
+        config = worker.model_runner.vllm_config
+        config.quant_config = object()
+
+        @contextmanager
+        def set_current_vllm_config(actual):
+            assert actual is config
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+        module = types.ModuleType("vllm.config")
+        module.set_current_vllm_config = set_current_vllm_config
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
     monkeypatch.setattr(worker, "_iter_all_models", lambda: [worker.model_runner.model])
     monkeypatch.setattr(worker, "_iter_all_models_with_config", lambda: [(worker.model_runner.model, None)])
     monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
@@ -343,10 +361,11 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
     if fail_receive:
         with pytest.raises(RuntimeError, match="transfer failed"):
             worker.update_weights_from_ipc()
-        assert events == ["start_reload", "bucket"]
+        expected = ["start_reload", "bucket"]
     else:
         worker.update_weights_from_ipc()
-        assert events == ["start_reload", "bucket", "bucket", "finish_reload"]
+        expected = ["start_reload", "bucket", "bucket", "finish_reload"]
+    assert events == (["enter", *expected, "exit"] if quantized else expected)
 
 
 @pytest.mark.parametrize("mode", [None, "layerwise", "direct"])

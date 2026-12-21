@@ -592,6 +592,26 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
     get_torch_device().empty_cache()
 
 
+def _offload_optimizer_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    # Leave tensor subclasses and non-dense layouts to their native transfer.
+    if not (
+        type(tensor) is torch.Tensor
+        and tensor.is_cuda
+        and tensor.layout == torch.strided
+        and not tensor.is_nested
+        and tensor.is_contiguous()
+        and torch.are_deterministic_algorithms_enabled()
+        and torch.utils.deterministic.fill_uninitialized_memory
+    ):
+        return tensor.to("cpu", non_blocking=True)
+
+    # A deterministic empty_strided fills the entire CPU destination before the
+    # copy. Allocate fresh pinned storage and overwrite every byte on this stream.
+    host = torch.empty(0, dtype=tensor.dtype, device="cpu", pin_memory=True)
+    host.set_(host.untyped_storage(), 0, tensor.size(), tensor.stride())
+    return host.copy_(tensor, non_blocking=True)
+
+
 @torch.no_grad()
 def offload_megatron_copy_params(optimizers):
     """
@@ -610,7 +630,7 @@ def offload_megatron_copy_params(optimizers):
     def offload_tensor_to_cpu(tensor):
         if tensor is None:
             return
-        tensor.data = tensor.data.to("cpu", non_blocking=True)
+        tensor.data = _offload_optimizer_tensor(tensor.data)
 
     def offload_group_to_cpu(group):
         if group is None:
@@ -701,13 +721,13 @@ def offload_megatron_optimizer(optimizers):
                 opt_state_dict_values = _opt.optimizer.state.values()
                 for v in opt_state_dict_values:
                     if "exp_avg" in v:
-                        v["exp_avg"] = v["exp_avg"].to("cpu", non_blocking=True)
+                        v["exp_avg"] = _offload_optimizer_tensor(v["exp_avg"])
                     if "exp_avg_sq" in v:
-                        v["exp_avg_sq"] = v["exp_avg_sq"].to("cpu", non_blocking=True)
+                        v["exp_avg_sq"] = _offload_optimizer_tensor(v["exp_avg_sq"])
                     # Offload additional optimizer state that is stored under
                     # "master_param" when use_precision_aware_optimizer=True.
                     if "master_param" in v:
-                        v["master_param"] = v["master_param"].to("cpu", non_blocking=True)
+                        v["master_param"] = _offload_optimizer_tensor(v["master_param"])
 
         try:
             # Free TransformerEngine's dummy weight gradients cache
